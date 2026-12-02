@@ -1561,15 +1561,24 @@ moderation  две ноты, один толчок             копия для
 - `AudioAttributes` must say `USAGE_NOTIFICATION`, or the sound is routed to the media stream
   and a phone with music muted plays nothing.
 
-### iOS: time-sensitive now, a custom sound with the next build
+### iOS: time-sensitive, and a custom sound named per channel
 
 `interruption-level: time-sensitive` is sent already — it breaks through Focus and Do Not
 Disturb and needs no permission from Apple, only the
-`com.apple.developer.usernotifications.time-sensitive` entitlement, now declared in `app.json`.
-Until an iOS build ships, the entitlement is absent and iOS simply ignores the field, so sending
-it early costs nothing.
+`com.apple.developer.usernotifications.time-sensitive` entitlement, declared in `app.json`.
+Before the first iOS build the entitlement was absent and iOS simply ignored the field, so
+sending it early cost nothing.
 
-The sound stays `default` on iOS on purpose: a custom one has to sit **inside the bundle**, and
-there is no `ios/` directory in the repository — EAS generates it. Name a file that is not in
-the bundle and the behaviour on a missing sound is the system's business, which can mean silence.
-The name goes in on the same day the file does.
+`aps.sound` carries `<channel>.wav` — the same name that Android uses as its `channelId`, so one
+name answers for both platforms. On iOS the sound is a **file inside the bundle** and the message
+can only name it; the file gets there through
+`plugins/with-ios-notification-sounds.js` in the app repository, which runs inside `expo prebuild`
+on the EAS builder and adds it to Copy Bundle Resources. Without a channel the sound stays
+`default`, exactly as a channel-less Android notification stays on the fallback channel.
+
+- ⚠️ **A wrong name surfaces nowhere.** Per Apple, a missing sound file falls back to the system
+  sound — the same shape of failure as a mismatched `channelId`. Only an ear on a real phone
+  can confirm it.
+- ⚠️ **Builds older than the sound have no file.** The server names the sound for everyone, so
+  1.0.15 and below keep the system sound. Deliberate: the server cannot tell versions apart —
+  `users.fcmTokens` holds token strings and nothing else.
