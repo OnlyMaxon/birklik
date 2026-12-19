@@ -1032,6 +1032,34 @@ A moderator's copy carries `forModerator: true` and leads to the moderation pane
 bookings" — the moderator has no such booking of their own and would land on an empty screen.
 The app's moderation screen therefore accepts `?tab=` to open a section directly.
 
+## A push token belongs to the phone, not to the person
+
+`claimPushToken` — an `onWrite` trigger on `users/{userId}` — strips a freshly written FCM token
+from every other account that still holds it. Last login on a device wins, which is the only
+correct rule: "this phone is mine" means exactly that somebody signed into it most recently.
+
+The app removes its own token on sign-out (`removePushToken`), but that only runs on a deliberate
+sign-out through the button. After a reinstall, a data wipe or an expired session the token stays
+on the old account forever; the next person signs in, `arrayUnion` adds the same token to them,
+and the phone is now registered to two people at once.
+
+⚠️ **This had already happened at scale.** On 2026-12-19 the database held 4 such tokens across 11
+records, the worst being **one phone registered to six accounts** — `apple.review@birklik.az`, the
+owner's moderator account and two duplicate pairs of real users. It caused no missing pushes; it
+caused the opposite, other people's notifications landing on one screen. The existing records were
+cleared in one pass by removing each shared token from *all* holders: nothing in the array says who
+the rightful owner is — there is no timestamp and no device marker — and the device re-registers on
+its own, because `registerPushToken` runs on every app launch.
+
+⚠️ **It cannot be fixed in the app.** The rules forbid writing to someone else's profile, rightly
+so; only the server can strip a stranger's token. That is also why the fix needed no new build of
+the app — a functions deploy was enough.
+
+⚠️ **No loop.** The cleanup only *removes* tokens, and on such a write the function computes an
+empty "added" list and stops before touching Firestore. It is called on every write to
+`users/{id}` — a renamed profile, a tier change, a block — and that cost is deliberate: with no
+added token it returns on its first line.
+
 ## Scheduled functions
 
 All in `europe-west1`, defined in `firebase-functions/src/index.ts`. They are deployed

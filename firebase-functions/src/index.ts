@@ -20,6 +20,7 @@ import { auditTierChange } from './moderation/tier-audit';
 import { deleteAccount } from './account/delete-account';
 import { setUserBlocked } from './moderation/block-user';
 import { notifyBookingCreated } from './notifications/booking-created';
+import { claimPushTokens } from './notifications/claim-push-token';
 import { recordPaymentRevenue, recordRefundRevenue } from './revenue/record-revenue';
 import { reportClientError } from './diagnostics/report-client-error';
 
@@ -153,6 +154,35 @@ export const onNotificationCreated = functions
       ...(channel ? { channel } : {}),
     });
 
+    return null;
+  });
+
+/**
+ * Отдаёт токен устройства тому, кто вошёл на нём последним.
+ *
+ * Разбор — в шапке `claimPushTokens`. Коротко: один телефон оказывался записан
+ * нескольким аккаунтам, и уведомления посторонних летели на один экран.
+ *
+ * ⚠️ `onWrite`, а не `onUpdate`: профиль может родиться сразу с токеном, если
+ * запись токена и создание документа сольются в одну операцию. На `onUpdate`
+ * такой случай прошёл бы мимо.
+ *
+ * Отказ уборки не должен ронять запись профиля: токен уже записан, пуши уже
+ * ходят. Поэтому ошибка только пишется в журнал функций.
+ */
+export const claimPushToken = functions
+  .region('europe-west1')
+  .firestore.document('users/{userId}')
+  .onWrite(async (change, context) => {
+    try {
+      await claimPushTokens(
+        context.params.userId,
+        change.before.exists ? change.before.data() : undefined,
+        change.after.exists ? change.after.data() : undefined
+      );
+    } catch (error) {
+      console.error('[PushToken] Уборка токенов не удалась:', context.params.userId, error);
+    }
     return null;
   });
 
