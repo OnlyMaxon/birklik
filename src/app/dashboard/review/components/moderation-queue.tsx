@@ -7,7 +7,7 @@ import {useLanguage} from '@/components/providers'
 import { getPendingProperties, deleteCommentFromProperty, getAllCommentsForModeration, CommentWithProperty, getAllProperties, deleteProperty, rejectProperty, getAllBookings, deleteBooking, editBooking, BookingConflictError } from '@/services'
 import { createListingRejectedNotification } from '@/services/notifications-service'
 import { getAllReports, closeReport } from '@/services/report-service'
-import { getAllUsers, UserRecord } from '@/services/user-service'
+import { getAllUsers, getEmailVerifiedMap, UserRecord } from '@/services/user-service'
 import { getRevenueMonths } from '@/services/revenue-service'
 import { setUserBlocked } from '@/services/block-service'
 import { Language, Property, CommentReport, Booking, MonthlyRevenue } from '@birklik/core/types'
@@ -53,6 +53,16 @@ export const ModerationQueue: React.FC = () => {
   const [isClosingReport, setIsClosingReport] = React.useState<string | null>(null)
   const [isDeletingListing, setIsDeletingListing] = React.useState<string | null>(null)
   const [allUsers, setAllUsers] = React.useState<UserRecord[]>([])
+  /**
+   * Кто подтвердил почту. Берётся у Firebase Auth через свой адрес, в базе
+   * этого признака нет — разбор в шапке `getEmailVerifiedMap`.
+   *
+   * ⚠️ Отказ запоминается отдельно: пометка стоит только у неподтверждённых,
+   * то есть её отсутствие читается как «подтверждён». Молчаливый отказ показал
+   * бы всех подтверждёнными.
+   */
+  const [emailVerified, setEmailVerified] = React.useState<Record<string, boolean>>({})
+  const [emailCheckFailed, setEmailCheckFailed] = React.useState(false)
   const [userSearch, setUserSearch] = React.useState('')
   const [selectedUser, setSelectedUser] = React.useState<UserRecord | null>(null)
   // Блокировка человека. Окно подтверждения отдельное от окна профиля:
@@ -82,14 +92,15 @@ export const ModerationQueue: React.FC = () => {
   const loadPendingListings = React.useCallback(async () => {
     setIsLoading(true)
     setError('')
-    const [listings, comments, reports, allProps, users, bookings, revenue] = await Promise.all([
+    const [listings, comments, reports, allProps, users, bookings, revenue, verified] = await Promise.all([
       getPendingProperties(),
       getAllCommentsForModeration(),
       getAllReports(),
       getAllProperties(),
       getAllUsers(),
       getAllBookings(),
-      getRevenueMonths()
+      getRevenueMonths(),
+      getEmailVerifiedMap()
     ])
     setPendingListings(listings)
     setAllComments(comments)
@@ -99,6 +110,8 @@ export const ModerationQueue: React.FC = () => {
     setAllBookings(bookings)
     setRevenueMonths(revenue.months)
     setRevenueFailed(revenue.failed)
+    setEmailVerified(verified.map)
+    setEmailCheckFailed(verified.failed)
     setIsLoading(false)
   }, [])
 
@@ -969,6 +982,10 @@ export const ModerationQueue: React.FC = () => {
                 onChange={(e) => setUserSearch(e.target.value)}
               />
 
+              {emailCheckFailed && (
+                <div className="people-check-failed">{t.moderation.emailCheckFailed}</div>
+              )}
+
               {allUsers.length === 0 ? (
                 <div className="people-empty">
                   {language === 'en' ? 'No users found.' : language === 'ru' ? 'Пользователи не найдены.' : 'İstifadəçi tapılmadı.'}
@@ -997,6 +1014,20 @@ export const ModerationQueue: React.FC = () => {
                             {u.name || '—'}
                             {u.blocked && (
                               <span className="people-blocked-badge">{t.moderation.blockedBadge}</span>
+                            )}
+                            {/* ⚠️ Пометка стоит ТОЛЬКО у неподтверждённых, зелёной
+                                «подтверждён» нет: из 296 учёток подтверждены 199, и
+                                пометка на каждой второй строке перестала бы читаться.
+                                ⚠️ Отсутствие человека в карте — тоже «не подтверждён»:
+                                учётной записи у него нет вовсе (остались профили от
+                                удалённых аккаунтов), а не «всё в порядке».
+                                ⚠️ При отказе проверки не рисуем НИЧЕГО — иначе показали
+                                бы неподтверждёнными всех разом. Об отказе говорит
+                                отдельная подпись над списком. */}
+                            {!emailCheckFailed && emailVerified[u.id] !== true && (
+                              <span className="people-unverified-badge">
+                                {t.moderation.emailUnverifiedBadge}
+                              </span>
                             )}
                           </div>
                           <div className="people-email">{u.email || '—'}</div>

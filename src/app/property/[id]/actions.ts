@@ -9,7 +9,7 @@ import {
   arrayUnion,
   arrayRemove
 } from '@/lib/firebase/firestore-rest'
-import {getSession} from '@/lib/auth/session'
+import {getSession, type Session} from '@/lib/auth/session'
 import type {Booking, Comment, Property, ReportReason} from '@birklik/core/types'
 import {propertyIdSchema, bookingSchema, replySchema} from './validators'
 import {getProperty, getUserProfile} from './queries'
@@ -20,9 +20,43 @@ class BookingConflictError extends Error {}
 
 export type ActionResult<T extends object = object> = ({success: true} & T) | {success: false; error: string}
 
+/**
+ * Неподтверждённая почта — не полноценная учётная запись.
+ *
+ * ⚠️ **Почему это понадобилось отдельной проверкой.** До 2026-12-22 вход на
+ * сайте давал почти всё. Кабинет `/dashboard` действительно закрыт его
+ * `layout.tsx` — но страница объявления ОТКРЫТА ВСЕМ, и оттуда человек с
+ * неподтверждённой почтой бронировал жильё, комментировал и выставлял оценки
+ * наравне с подтверждёнными. Проверяли её только адреса `/api/property/*`, то
+ * есть путь мобильного приложения; серверные экшены сайта — нет. Выходило, что
+ * одно и то же действие с телефона отклонялось, а из браузера проходило.
+ *
+ * ⚠️ В `api/property/comments/route.ts` при этом стоял комментарий «На сайте до
+ * комментариев такой человек не доходит: его удерживает экран подтверждения».
+ * Это было неправдой: экран удерживает только кабинет.
+ *
+ * В боевой базе на день правки: 296 учётных записей, у 97 почта не
+ * подтверждена. Запрет при этом не отнял ни одной живой сделки — ни одной
+ * брони от них не было, объявление было одно.
+ *
+ * ⚠️ Проверка стоит ЗДЕСЬ, а не только в правилах Firestore: брони и
+ * объявления клиент пишет в Firestore сам, а комментарии, оценки и жалобы —
+ * сервер под сервис-аккаунтом, которого правила не касаются вообще. Поэтому
+ * запрет живёт в двух местах, и оба обязательны. Ровно так же устроен запрет
+ * заблокированному — см. шапку `interactions.ts`.
+ *
+ * @returns готовый отказ или `null`, если действовать можно.
+ */
+function refusalIfUnverified(session: Session): {success: false; error: string} | null {
+  return session.emailVerified ? null : {success: false, error: 'email-not-verified'}
+}
+
 export async function createBookingAction(propertyId: string, checkInDate: string, checkOutDate: string): Promise<ActionResult<{booking: Booking}>> {
   const session = await getSession()
   if (!session) return {success: false, error: 'not-authenticated'}
+
+  const refusal = refusalIfUnverified(session)
+  if (refusal) return refusal
 
   const parsed = bookingSchema.safeParse({propertyId, checkInDate, checkOutDate})
   if (!parsed.success) return {success: false, error: 'invalid-input'}
@@ -144,6 +178,9 @@ export async function addCommentAction(propertyId: string, text: string): Promis
   const session = await getSession()
   if (!session) return {success: false, error: 'not-authenticated'}
 
+  const refusal = refusalIfUnverified(session)
+  if (refusal) return refusal
+
   return addComment({uid: session.uid}, propertyId, text)
 }
 
@@ -174,6 +211,9 @@ export async function deleteCommentAction(propertyId: string, commentId: string)
 export async function addReplyAction(propertyId: string, parentCommentId: string, text: string): Promise<ActionResult<{reply: Comment}>> {
   const session = await getSession()
   if (!session) return {success: false, error: 'not-authenticated'}
+
+  const refusal = refusalIfUnverified(session)
+  if (refusal) return refusal
 
   const parsed = replySchema.safeParse({propertyId, parentCommentId, text})
   if (!parsed.success) return {success: false, error: 'invalid-input'}
@@ -217,6 +257,9 @@ export async function addRatingAction(propertyId: string, rating: number): Promi
   const session = await getSession()
   if (!session) return {success: false, error: 'not-authenticated'}
 
+  const refusal = refusalIfUnverified(session)
+  if (refusal) return refusal
+
   return addRating({uid: session.uid}, propertyId, rating)
 }
 
@@ -229,6 +272,9 @@ export async function reportCommentAction(
 ): Promise<ActionResult> {
   const session = await getSession()
   if (!session) return {success: false, error: 'not-authenticated'}
+
+  const refusal = refusalIfUnverified(session)
+  if (refusal) return refusal
 
   // Сама жалоба живёт в `lib/interactions`: её подают и с сайта, и из
   // приложения, и разойтись эти пути не должны. Здесь только личность.

@@ -2,7 +2,7 @@ import {afterAll, beforeEach, describe, it} from 'vitest'
 import {assertFails, assertSucceeds} from '@firebase/rules-unit-testing'
 import {doc, getDoc, setDoc, updateDoc, deleteDoc, arrayUnion, arrayRemove} from 'firebase/firestore'
 import {
-  getTestEnv, authed, anon, moderator,
+  getTestEnv, authed, anon, moderator, unverified,
   OWNER, GUEST, STRANGER, PROPERTY_ID, propertyDoc
 } from './helpers'
 
@@ -266,6 +266,27 @@ describe('properties: создание', () => {
       setDoc(newProperty(authed(env, GUEST)), propertyDoc({
         ownerId: GUEST, listingTier: 'premium', status: 'draft'
       }))
+    )
+  })
+
+  // ⚠️ Решение владельца 2026-12-22. Без него выходило наперекосяк:
+  // забронировать жильё неподтверждённый уже не мог, а выставить своё — мог.
+  it('ЗАПРЕЩЕНО подавать объявление с неподтверждённой почтой', async () => {
+    await assertFails(
+      setDoc(newProperty(unverified(env, GUEST)), propertyDoc({
+        ownerId: GUEST, listingTier: 'standard', status: 'pending'
+      }))
+    )
+  })
+
+  // Та же проверка, что у броней: отсутствие заявки — не то же самое, что её
+  // ложь, и правило обязано спрашивать наличие ключа отдельно.
+  it('ЗАПРЕЩЕНО подавать объявление, если заявки о почте в токене нет вовсе', async () => {
+    await assertFails(
+      setDoc(
+        doc(env.authenticatedContext(GUEST).firestore(), 'properties', 'new-prop'),
+        propertyDoc({ownerId: GUEST, listingTier: 'standard', status: 'pending'})
+      )
     )
   })
 

@@ -84,3 +84,6 @@ graphify-out/
 
 # Личные рабочие заметки (аккаунты, доступы, напоминания)
 NOTES.local.md
+
+# Разбор задач, живёт рядом с NOTES.local.md
+TODO.local.md

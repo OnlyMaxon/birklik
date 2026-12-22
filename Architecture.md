@@ -1032,6 +1032,29 @@ A moderator's copy carries `forModerator: true` and leads to the moderation pane
 bookings" — the moderator has no such booking of their own and would land on an empty screen.
 The app's moderation screen therefore accepts `?tab=` to open a section directly.
 
+## A new registration notifies every moderator
+
+`onUserCreated` — a Firestore `onCreate` trigger on `users/{userId}` — writes a `newUser`
+notification into every moderator's `users/{uid}/notifications`. `onNotificationCreated` then
+delivers the push, as it does for every other kind, so this needed no new build of the app.
+
+⚠️ **The trigger watches the profile document, not the account.** Firebase offers
+`functions.auth.user().onCreate`, and it is the wrong tool here: registration happens in two
+steps. The account is created first, and only then is the profile written with the name, email
+and phone — on the site by the `completeRegistrationAction` server action, in the app by the
+client right after `createUserWithEmailAndPassword`. An account trigger would outrun the second
+half, and moderators would be told "somebody registered" with no name. The profile document, by
+contrast, is born filled in, and both platforms write it the same way — one dispatch covers the
+site and the app, exactly as with `onBookingCreated`.
+
+⚠️ The flip side: a registration that breaks between creating the account and writing the
+profile produces no notification. That is not a loss — no such record appears in the People
+section either, so there is nothing to tell a moderator about.
+
+Sound is the system default: no channel was ever chosen for this kind, and dropping it into
+"Rezervasiyalar" would lie to the person in their phone settings. For scale: two moderators,
+46 registrations in the last thirty days.
+
 ## A push token belongs to the phone, not to the person
 
 `claimPushToken` — an `onWrite` trigger on `users/{userId}` — strips a freshly written FCM token
@@ -1181,7 +1204,7 @@ and `Xaçmaz` both carried `Хачмас`).
 
 ## Security rules
 
-`pnpm test:rules` runs 159 tests against the Firestore emulator: it starts the emulator, runs
+`pnpm test:rules` runs 163 tests against the Firestore emulator: it starts the emulator, runs
 `vitest` with `vitest.rules.config.ts`, then shuts it down. Tests live in `tests/rules/` and are
 excluded from the default suite, because `pnpm test:run` must pass without an emulator.
 
@@ -1198,6 +1221,79 @@ Two habits these tests exist to enforce:
   `diff(resource.data).affectedKeys()` on updates, plain `keys()` only on creates.
 - **Writing a field its existing value does not make it an affected key.** A rule that forbids
   changing `status` will still allow a write that sets `status` to what it already was.
+- **A token claim the test context does not set is absent, not false**, and the helpers must
+  imitate a real token. `authenticatedContext(uid)` with no claims builds a token carrying no
+  `email_verified` at all; when the rules started requiring it on 2026-12-22, five existing
+  creation tests failed immediately. `authed()`, `moderator()` and `blocked()` now all claim
+  `email_verified: true`, because a real password login always carries it — without that,
+  `blocked()` would be refused by the *email* check and the blocking tests would pass green
+  having verified nothing.
+
+## An unverified email is not a full account
+
+Until 2026-12-22 signing in was almost enough on its own. The site's `/dashboard` really is
+closed by its `layout.tsx` — but **a listing page is open to everyone**, and from there a person
+whose email was never confirmed booked places, left comments and posted ratings exactly like
+anybody else. Only the `/api/property/*` handlers checked, i.e. the mobile app's path; the site's
+own server actions did not. The same action was refused from a phone and accepted from a browser.
+The app had no check anywhere at all, although `(auth)/login.tsx` carried a comment promising
+that "a guard layout will intercept an unverified email" — there was no such layout.
+
+The gate now stands in three layers, and all three are needed:
+
+| layer | covers |
+|---|---|
+| Firestore rules — `isEmailVerified()` | Bookings and listings, which the client writes to Firestore directly |
+| Server — `refusalIfUnverified` in `property/[id]/actions.ts`, plus the `/api/property/*` handlers | Comments, ratings and reports, which the service account writes and the rules never see |
+| UI — `useVerifiedGate` in the app, the booking button on the site | Sends the person to the confirmation screen instead of refusing with no reason |
+
+This mirrors how the ban on a blocked person works, and for the same reason: two different write
+paths, neither of which covers the other.
+
+⚠️ **The claim lives in the token, so it is up to an hour stale.** Both platforms therefore force
+a fresh token the moment confirmation succeeds — the site re-mints its session cookie in
+`email-verification-client.tsx`, the app calls `getIdToken(true)` in `refreshUser`. Without that
+a person would read "confirmed" on screen while the database kept refusing them. The site had
+already fallen into this once: the dashboard bounced them back to the confirmation screen in a
+loop.
+
+⚠️ **Presence of the key is checked separately**, exactly as in `isBlocked()`: reading a missing
+claim does not yield false, it aborts the rule, and an aborted rule inside `&&` denies.
+
+Listing creation requires confirmation too — the owner's decision on 2026-12-22. Without it the
+result was lopsided: an unverified person could not book a place but could advertise one. Only
+*new* listings are affected; those already on display stay.
+
+Cost of switching it on, measured in the live database the same day: 296 accounts, 97 unverified
+— a third of the platform — but between them **one** listing and **zero** bookings. Nothing live
+was taken away.
+
+## Who confirmed their email is not stored in the database
+
+The People section of the moderation panel marks unconfirmed accounts. The flag is **not** a
+field in `users/{uid}`, and that is a decision rather than an omission: **Firebase Auth knows it
+for every account that exists, including the oldest.** A `accounts:batchGet` read on 2026-12-22
+returned 296 accounts with 199 confirmed and not a single "don't know".
+
+A Firestore field would have meant migrating three hundred documents, a rules change (a client
+must not be able to write "confirmed" about itself), and keeping it fresh from two apps — all to
+hold a copy of something already known. A copy can drift from the original; the original cannot.
+
+`/api/moderation/email-verified` serves it instead: moderator-only, accepting both the site's
+session cookie and the app's ID token, returning the full uid → boolean map.
+
+⚠️ **The full map, not a list of the unconfirmed.** The badge is drawn only for unconfirmed
+people, so its absence reads as "confirmed". A list alone could not distinguish "known to be
+fine" from "nothing known" — and the latter exists: ten profiles in the database are leftovers of
+deleted accounts with no Auth record at all. Against the full map the UI sees them missing and
+marks them honestly.
+
+⚠️ **A failed lookup is reported, never swallowed.** An empty map would show everybody as
+confirmed, which is a lie in the most convenient direction; both clients keep a separate `failed`
+flag and print `emailCheckFailed` above the list instead of drawing badges.
+
+There is no green "confirmed" badge. With 199 of 296 confirmed, a mark on every other row stops
+reading as a mark; a moderator needs to spot the exception, not to have the norm confirmed.
 
 ## Photo storage: four URL shapes, one parser
 

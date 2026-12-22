@@ -83,6 +83,13 @@ const getIconMeta = (type: NotificationType): { color: string; svg: React.ReactN
         color: 'purple',
         svg: <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
       }
+    case 'newUser':
+      // Человек с плюсом: уведомление не про объявление и не про бронь, а про
+      // появление нового человека на площадке.
+      return {
+        color: 'blue',
+        svg: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg>
+      }
     case 'invoiceSent':
       return {
         color: 'amber',
@@ -113,6 +120,11 @@ const renderExtraDetails = (notification: Notification, language: string): React
   if (n.amount && n.currency) rows.push({ label: language === 'en' ? 'Amount' : language === 'ru' ? 'Сумма' : 'Məbləğ', value: `${n.amount} ${n.currency}` })
   if (n.packageTier) rows.push({ label: language === 'en' ? 'Package' : language === 'ru' ? 'Пакет' : 'Paket', value: String(n.packageTier).toUpperCase() })
   if (n.propertyTitle) rows.push({ label: language === 'en' ? 'Property' : language === 'ru' ? 'Объявление' : 'Elan', value: n.propertyTitle as string })
+  // Новая регистрация: почта и телефон лежат своими полями, а не в `bookerEmail`
+  // — тот принадлежит гостю брони, и класть туда человека, который ничего не
+  // бронировал, значило бы соврать про содержимое документа.
+  if (n.relatedUserEmail) rows.push({ label: 'Email', value: n.relatedUserEmail as string })
+  if (n.relatedUserPhone) rows.push({ label: language === 'en' ? 'Phone' : language === 'ru' ? 'Телефон' : 'Telefon', value: n.relatedUserPhone as string })
 
   if (!rows.length) return null
   return (
@@ -143,6 +155,8 @@ const getActionLabel = (type: string, language: string): string | null => {
       return language === 'en' ? 'View property' : language === 'ru' ? 'Посмотреть объявление' : 'Elanı gör'
     case 'commentReport':
       return language === 'en' ? 'View reports' : language === 'ru' ? 'Посмотреть жалобы' : 'Şikayətlərə bax'
+    case 'newUser':
+      return language === 'en' ? 'View people' : language === 'ru' ? 'Посмотреть людей' : 'İstifadəçilərə bax'
     default:
       return null
   }
@@ -242,6 +256,12 @@ export const NotificationsTab = React.memo(() => {
         break
       case 'commentReport':
         navigate('/dashboard/review?tab=reports')
+        break
+      // Новая регистрация — в «Люди» модераторки. Объявления у неё нет вовсе:
+      // человек только завёл учётную запись и ещё ничего не подал. Уведомление
+      // приходит ТОЛЬКО модераторам, посторонних этот переход не касается.
+      case 'newUser':
+        navigate('/dashboard/review?tab=people')
         break
       default:
         break

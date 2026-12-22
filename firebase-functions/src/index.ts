@@ -21,6 +21,7 @@ import { deleteAccount } from './account/delete-account';
 import { setUserBlocked } from './moderation/block-user';
 import { notifyBookingCreated } from './notifications/booking-created';
 import { claimPushTokens } from './notifications/claim-push-token';
+import { notifyUserRegistered } from './notifications/user-registered';
 import { recordPaymentRevenue, recordRefundRevenue } from './revenue/record-revenue';
 import { reportClientError } from './diagnostics/report-client-error';
 
@@ -182,6 +183,32 @@ export const claimPushToken = functions
       );
     } catch (error) {
       console.error('[PushToken] Уборка токенов не удалась:', context.params.userId, error);
+    }
+    return null;
+  });
+
+/**
+ * Сообщает модераторам, что зарегистрировался новый человек.
+ *
+ * Разбор — в шапке `notifyUserRegistered`. Коротко: триггер стоит на документе
+ * ПРОФИЛЯ, а не на учётной записи, потому что имя и телефон появляются вторым
+ * шагом регистрации, и триггер учётки опередил бы их.
+ *
+ * ⚠️ На этом же пути уже висит `claimPushToken` с `onWrite`. Два триггера на
+ * одном документе — это штатно: каждый получает своё событие, и порядок между
+ * ними не важен, потому что они ничего друг у друга не читают.
+ *
+ * Отказ рассылки не должен ронять регистрацию: человек уже заведён, профиль
+ * записан. Поэтому ошибка только пишется в журнал функций.
+ */
+export const onUserCreated = functions
+  .region('europe-west1')
+  .firestore.document('users/{userId}')
+  .onCreate(async (snap, context) => {
+    try {
+      await notifyUserRegistered(context.params.userId, snap.data() ?? {});
+    } catch (error) {
+      console.error('[NewUser] Не удалось сообщить модераторам:', context.params.userId, error);
     }
     return null;
   });

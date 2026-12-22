@@ -30,13 +30,41 @@ export async function getTestEnv(): Promise<RulesTestEnvironment> {
   return testEnv
 }
 
+/**
+ * Обычный вошедший человек.
+ *
+ * ⚠️ `email_verified: true` здесь ОБЯЗАТЕЛЕН, и это не украшение. Правила с
+ * 2026-12-22 требуют подтверждённую почту при создании брони и объявления, а
+ * `authenticatedContext(uid)` без заявок строит токен, в котором ключа
+ * `email_verified` НЕТ ВОВСЕ. Правило проверяет его наличие отдельно (иначе
+ * обращение к отсутствующему ключу роняет проверку), то есть такой токен
+ * считается неподтверждённым — и пять тестов на создание отвалились сразу же,
+ * ещё до выкладки. Боевой токен входа по паролю заявку несёт всегда, поэтому
+ * «обычный человек» в тестах обязан выглядеть так же.
+ */
 export function authed(env: RulesTestEnvironment, uid: string): RulesTestContext {
-  return env.authenticatedContext(uid)
+  return env.authenticatedContext(uid, {email_verified: true})
 }
 
-/** Модератор отличается заявкой в токене, а не документом в базе. */
+/**
+ * Вошёл, но почту НЕ подтвердил.
+ *
+ * Отдельным помощником, а не `authenticatedContext(uid)` без заявок: так в
+ * тесте видно, что проверяется именно неподтверждённая почта, а не случайно
+ * обеднённый токен.
+ */
+export function unverified(env: RulesTestEnvironment, uid: string): RulesTestContext {
+  return env.authenticatedContext(uid, {email_verified: false})
+}
+
+/**
+ * Модератор отличается заявкой в токене, а не документом в базе.
+ *
+ * Почта подтверждена — у настоящего модератора иначе и не бывает, а без заявки
+ * он не смог бы создать ни объявление, ни бронь.
+ */
 export function moderator(env: RulesTestEnvironment): RulesTestContext {
-  return env.authenticatedContext(MODERATOR, {moderator: true})
+  return env.authenticatedContext(MODERATOR, {moderator: true, email_verified: true})
 }
 
 export function anon(env: RulesTestEnvironment): RulesTestContext {
@@ -51,7 +79,11 @@ export function anon(env: RulesTestEnvironment): RulesTestContext {
  * мимо настоящего запрета и ничего бы не проверил.
  */
 export function blocked(env: RulesTestEnvironment, uid: string): RulesTestContext {
-  return env.authenticatedContext(uid, {blocked: true})
+  // ⚠️ `email_verified: true` здесь тоже обязателен, и по той же причине, по
+  // которой заявка `blocked` стоит в токене, а не в документе: без него
+  // заблокированному отказывала бы ПРОВЕРКА ПОЧТЫ, а тест на блокировку прошёл
+  // бы зелёным, ничего не проверив.
+  return env.authenticatedContext(uid, {blocked: true, email_verified: true})
 }
 
 export const PROPERTY_ID = 'prop-1'

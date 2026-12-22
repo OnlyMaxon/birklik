@@ -37,6 +37,34 @@ service cloud.firestore {
         && request.auth.token.blocked == true;
     }
 
+    // Подтверждена ли почта. Как и `blocked`, признак лежит в ЗАЯВКЕ ТОКЕНА:
+    // он приехал вместе с запросом и проверяется бесплатно, без чтения
+    // документов.
+    //
+    // ⚠️ Наличие ключа проверяется ОТДЕЛЬНО — по той же причине, что у
+    // `isBlocked()`: обращение к несуществующему ключу заявки не даёт «ложь», а
+    // РОНЯЕТ проверку, а это внутри `&&` равносильно отказу. У входа по паролю
+    // Firebase кладёт `email_verified` всегда, но полагаться на это нельзя:
+    // появится вход через Google или анонимный — и короткая запись отказала бы
+    // всем подряд, то есть «сайт сломался весь».
+    //
+    // ⚠️ Цена заявки — задержка до часа: она обновляется при продлении токена.
+    // Поэтому обе площадки, подтвердив почту, ПРИНУДИТЕЛЬНО берут свежий токен
+    // (`getIdToken(true)`): сайт — в `email-verification-client.tsx`,
+    // приложение — в `refreshUser` своего `AuthProvider`. Без этого человек
+    // видел бы «подтверждено» на экране и отказ от базы.
+    //
+    // ⚠️ Проверка здесь НЕ заменяет серверной. Комментарии, оценки и жалобы
+    // пишет сервис-аккаунт, которого правила не касаются вовсе, — там тот же
+    // запрет стоит в `refusalIfUnverified` (`property/[id]/actions.ts`) и в
+    // обработчиках `/api/property/*`. Как и с блокировкой, запрет живёт в двух
+    // местах, и оба обязательны.
+    function isEmailVerified() {
+      return request.auth != null
+        && 'email_verified' in request.auth.token
+        && request.auth.token.email_verified == true;
+    }
+
     // В избранном менялась только отметка самого вошедшего.
     // Проверяются обе стороны: и что добавили не чужой uid, и что убрали не чужой.
     // hasOnly на пустом множестве истинен, поэтому «ничего не изменилось» тоже
@@ -106,8 +134,13 @@ service cloud.firestore {
 
       // Create: paid-tier metadata is never client-controlled. Paid listings begin
       // as drafts and are activated by the verified Azericard callback.
+      // ⚠️ Подтверждённая почта обязательна с 2026-12-22 — решение владельца.
+      // Без неё выходило наперекосяк: забронировать жильё неподтверждённый уже
+      // не мог, а выставить своё — мог. Запрет только на НОВЫЕ объявления:
+      // стоящие на витрине он не трогает, их снимает отдельное решение.
       allow create: if request.auth != null
         && !isBlocked()
+        && isEmailVerified()
         && request.resource.data.ownerId == request.auth.uid
         && request.resource.data.isFeatured == false
         && !request.resource.data.keys().hasAny(['premiumExpiresAt', 'vipExpiresAt'])
@@ -301,8 +334,15 @@ service cloud.firestore {
       allow read: if request.auth != null;
       
       // Create: user booking must be created by the authenticated user with 'pending' status
+      //
+      // ⚠️ Подтверждённая почта обязательна с 2026-12-22. До этого бронь от
+      // неподтверждённого проходила везде: правила её не спрашивали, сайт в
+      // `createBookingAction` не спрашивал, приложение не спрашивало вовсе.
+      // Владелец объявления получал заявку с почтой, которой, возможно, не
+      // существует, и звонить ему было некуда.
       allow create: if request.auth != null
         && !isBlocked()
+        && isEmailVerified()
         && request.resource.data.userId == request.auth.uid
         && request.resource.data.status == 'pending'
         && request.resource.data.keys().hasAny(['propertyId', 'checkInDate', 'checkOutDate', 'totalPrice', 'nights', 'userName', 'userEmail', 'userPhone']);

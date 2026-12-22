@@ -943,6 +943,32 @@
   white-space: nowrap;
 }
 
+/* Почта не подтверждена. Янтарный, а не красный: это не нарушение, а
+   незаконченная регистрация — красным помечен только заблокированный, и
+   спутать их на одной строке нельзя. */
+.people-unverified-badge {
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+/* Проверка почты не доехала. Нейтральная, без тревоги: это про нас, а не про
+   людей в списке. */
+.people-check-failed {
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: 12px;
+}
+
 .user-popup-actions {
   margin-top: 18px;
   padding-top: 16px;

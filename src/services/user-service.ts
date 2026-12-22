@@ -40,3 +40,37 @@ export const getAllUsers = async (): Promise<UserRecord[]> => {
     return []
   }
 }
+
+/**
+ * Кто подтвердил почту: uid → признак, плюс отметка об отказе.
+ *
+ * ⚠️ Признак НЕ хранится в Firestore намеренно — его знает сама Firebase Auth,
+ * у всех учётных записей до единой. Разбор решения — в шапке обработчика
+ * `/api/moderation/email-verified`.
+ *
+ * Отказ возвращается ОТМЕТКОЙ, а не пустой картой, по тому же правилу, что у
+ * `getRevenueMonths`: пометку интерфейс ставит только неподтверждённым, значит
+ * её отсутствие читается как «подтверждён», и молчаливый отказ показал бы всех
+ * подтверждёнными. Это враньё в самую удобную сторону.
+ */
+export interface EmailVerifiedLookup {
+  /** Пусто и `failed: false` бывает только у пустой базы. */
+  map: Record<string, boolean>
+  failed: boolean
+}
+
+export const getEmailVerifiedMap = async (): Promise<EmailVerifiedLookup> => {
+  try {
+    // Кука уходит сама: адрес свой, и браузер прикладывает её к запросу на тот
+    // же домен. Токен в заголовке нужен только приложению.
+    const response = await fetch('/api/moderation/email-verified', {cache: 'no-store'})
+    if (!response.ok) return {map: {}, failed: true}
+
+    const data = (await response.json()) as {success?: boolean; verified?: Record<string, boolean>}
+    if (!data.success || !data.verified) return {map: {}, failed: true}
+
+    return {map: data.verified, failed: false}
+  } catch {
+    return {map: {}, failed: true}
+  }
+}

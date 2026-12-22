@@ -1,7 +1,7 @@
 'use client'
 
 import React from 'react'
-import {useLanguage} from '@/components/providers'
+import {useAuth, useLanguage} from '@/components/providers'
 import {InlineSpinner} from '@/components'
 import {useNavigate} from '@/lib/navigation'
 import type {Booking} from '@birklik/core/types'
@@ -47,6 +47,12 @@ export function BookingCalendar({
   initialHasBooked
 }: BookingCalendarProps) {
   const {language, t} = useLanguage()
+  // ⚠️ Подтверждение почты читаем из провайдера, а не принимаем свойством, как
+  // `isAuthenticated`: то приезжает с сервера при отрисовке страницы и за час
+  // устаревает. Человек, подтвердивший почту в соседней вкладке, по свойству
+  // остался бы неподтверждённым до перезагрузки. Провайдер следит за учёткой
+  // живьём.
+  const {isEmailVerified} = useAuth()
   const navigate = useNavigate()
 
   const [displayMonth, setDisplayMonth] = React.useState(() => new Date())
@@ -144,6 +150,17 @@ export function BookingCalendar({
       setNotificationMessage(t.property.signInBook)
       setShowNotification(true)
       navigate('/login')
+      return
+    }
+    // ⚠️ Неподтверждённая почта. До 2026-12-22 бронь от такого человека
+    // проходила насквозь: кабинет его не пускал, а страница объявления —
+    // пускала, и `createBookingAction` ничего не спрашивал. Ведём туда же,
+    // куда кабинет, а не отказываем молча: отказ без причины читался бы как
+    // поломка сайта.
+    if (!isEmailVerified) {
+      setNotificationMessage(t.auth.verifyEmailTitle)
+      setShowNotification(true)
+      navigate('/verify-email')
       return
     }
     if (!selectedCheckIn || !selectedCheckOut) {

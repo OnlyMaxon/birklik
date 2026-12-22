@@ -2,7 +2,7 @@ import {afterAll, beforeEach, describe, it} from 'vitest'
 import {assertFails, assertSucceeds} from '@firebase/rules-unit-testing'
 import {doc, setDoc, updateDoc, deleteDoc, getDoc} from 'firebase/firestore'
 import {
-  getTestEnv, authed, anon, moderator,
+  getTestEnv, authed, anon, moderator, unverified,
   OWNER, GUEST, STRANGER, PROPERTY_ID, propertyDoc, bookingDoc
 } from './helpers'
 
@@ -54,6 +54,27 @@ describe('bookings: создание', () => {
   it('ЗАПРЕЩЕНО создавать бронь сразу подтверждённой', async () => {
     await assertFails(
       setDoc(fresh(authed(env, GUEST)), bookingDoc({id: 'booking-new', status: 'approved'}))
+    )
+  })
+
+  // ⚠️ До 2026-12-22 эта бронь проходила. Владелец объявления получал заявку с
+  // почтой, которой могло не существовать, и звонить ему было некуда.
+  it('ЗАПРЕЩЕНО бронировать с неподтверждённой почтой', async () => {
+    await assertFails(
+      setDoc(fresh(unverified(env, GUEST)), bookingDoc({id: 'booking-new'}))
+    )
+  })
+
+  // ⚠️ Отдельная проверка на ОТСУТСТВИЕ заявки, а не на её ложь. В правилах это
+  // разные вещи: обращение к несуществующему ключу заявки не даёт «ложь», а
+  // роняет проверку. Правило спрашивает наличие ключа отдельно — этот тест
+  // стережёт, чтобы ту проверку не сократили «для красоты».
+  it('ЗАПРЕЩЕНО бронировать, если заявки о почте в токене нет вовсе', async () => {
+    await assertFails(
+      setDoc(
+        doc(env.authenticatedContext(GUEST).firestore(), 'bookings', 'booking-new'),
+        bookingDoc({id: 'booking-new'})
+      )
     )
   })
 })
