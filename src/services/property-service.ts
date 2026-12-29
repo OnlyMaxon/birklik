@@ -3,13 +3,12 @@ import {
   doc,
   getDocs,
   getDoc,
+  getCountFromServer,
   addDoc,
   updateDoc,
   deleteDoc,
   query,
-  where,
-  orderBy,
-  limit
+  where
 } from 'firebase/firestore'
 import { ref, uploadBytes, deleteObject, getDownloadURL } from 'firebase/storage'
 import { auth } from '../lib/firebase/client'
@@ -20,6 +19,7 @@ import { Property, Comment } from '@birklik/core/types'
 import { describeFailure, reportSubmit } from './diagnostics-service'
 import * as logger from './logger'
 import {normalizePropertyImageUrls, storagePathFromImageSource} from '../lib/images'
+import {pickLocalized} from '@birklik/core/utils/localized'
 
 const COLLECTION_NAME = 'properties'
 
@@ -76,12 +76,19 @@ export const getPropertiesByOwner = async (ownerId: string): Promise<Property[]>
   try {
     const q = query(
       collection(db, COLLECTION_NAME),
-      where('ownerId', '==', ownerId),
-      orderBy('createdAt', 'desc')
+      where('ownerId', '==', ownerId)
     )
     const snapshot = await getDocs(q)
 
-    return snapshot.docs.map(mapDocToProperty)
+    // ⚠️ Порядок задаётся В ПАМЯТИ, а не `orderBy('createdAt')`. Firestore при
+    // сортировке МОЛЧА выбрасывает документы, у которых поля сортировки нет
+    // вовсе, — отказа не будет, запись просто не придёт. Здесь это значило бы,
+    // что у человека из его же кабинета пропало объявление. Пункт 16 аудита
+    // 2026-12-24; ровно так же и по той же причине устроены `getAllBookings` и
+    // `getPendingProperties`.
+    return snapshot.docs
+      .map(mapDocToProperty)
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
   } catch (error) {
     logger.error('Error getting user properties:', error)
     return []
@@ -120,9 +127,11 @@ export const createProperty = async (
 ): Promise<Property | null> => {
   const startedAt = Date.now()
   let step: 'photos' | 'saving' = 'photos'
+  // Что уже легло в хранилище. Нужно для уборки, если запись объявления сорвётся
+  // — см. `catch` ниже.
+  let imageUrls: string[] = []
   try {
     // Upload images if provided
-    let imageUrls: string[] = []
     if (imageFiles && imageFiles.length > 0) {
       imageUrls = await uploadPropertyImages(imageFiles)
     }
@@ -161,6 +170,31 @@ export const createProperty = async (
     return { id: docRef.id, ...propertyData } as Property
   } catch (error) {
     logger.error('Error creating property:', error)
+
+    // ⚠️⚠️ **Прибираем за собой: снимки уже в хранилище, а объявления нет.**
+    //
+    // Снимки грузятся ДО создания документа, значит сорвавшаяся запись
+    // оставляет их ничьими. Повтор грузит новый комплект — имя файла строится
+    // из `Date.now()`, — и при настойчивом человеке их набираются десятки.
+    //
+    // Раньше их подбирала только недельная уборка, и то через 30 дней. А пока
+    // они лежат, они ОТКРЫТЫ НА ЧТЕНИЕ по прямой ссылке: правила хранилища
+    // разрешают читать `properties/**` всем. Аудит 2026-12-24, пункт 14.
+    //
+    // ⚠️ Уборка не должна заслонить саму беду: её отказ только пишется в журнал,
+    // а наверх по-прежнему уходит `null` с донесением о настоящей причине.
+    if (imageUrls.length > 0) {
+      try {
+        const cleanup = await deletePropertyImages(imageUrls)
+        logger.warn(
+          `createProperty: подача сорвалась, убрано снимков ${cleanup.deleted.length} из ${imageUrls.length}`,
+          cleanup.failed
+        )
+      } catch (cleanupError) {
+        logger.error('createProperty: не удалось убрать снимки сорвавшейся подачи', cleanupError)
+      }
+    }
+
     // ⚠️ Возвращаемое значение НЕ меняется: вызывающие рассчитывают на `null`,
     // и переделывать их ради донесения нельзя. Причина теперь не теряется, но
     // уезжает отдельным путём — к нам, а не наружу.
@@ -282,44 +316,49 @@ export const updateProperty = async (
 export const deleteProperty = async (id: string): Promise<boolean> => {
   try {
     const property = await getPropertyById(id)
-    if (property?.images) {
-      await deletePropertyImages(property.images)
-    }
-
-    const uid = auth.currentUser?.uid
-    const asOwner = Boolean(uid && property?.ownerId && property.ownerId === uid)
 
     const bookingsSnapshot = await getDocs(
       query(collection(db, 'bookings'), where('propertyId', '==', id))
     )
 
-    // Владелец: одна выборка по себе на всё объявление вместо запроса на
-    // каждую бронь. И правилам годится, и обращений меньше.
-    const ownRequests = asOwner
-      ? await getDocs(
-          query(collection(db, 'cancellationRequests'), where('ownerId', '==', uid))
-        )
-      : null
-
+    // ⚠️ Здесь же подчищались связанные запросы отмены из `cancellationRequests`
+    // — отдельной выборкой по владельцу, а для модератора ещё и запросом на
+    // КАЖДУЮ бронь. Коллекции больше нет: состояние отмены и раньше жило в самой
+    // брони, а читателей у неё не было ни на одной площадке. Пункт 23 аудита
+    // 2026-12-24.
     for (const bookingDoc of bookingsSnapshot.docs) {
-      const requests = ownRequests
-        ? ownRequests.docs.filter(request => request.data().bookingId === bookingDoc.id)
-        : (
-            await getDocs(
-              query(
-                collection(db, 'cancellationRequests'),
-                where('bookingId', '==', bookingDoc.id)
-              )
-            )
-          ).docs
-
-      for (const request of requests) {
-        await deleteDoc(request.ref)
-      }
       await deleteDoc(bookingDoc.ref)
     }
 
     await deleteDoc(doc(db, COLLECTION_NAME, id))
+
+    // ⚠️⚠️ **Снимки убираются ПОСЛЕДНИМИ, после самого объявления.**
+    //
+    // Прежде они шли ПЕРВЫМИ — до броней, до запросов отмены и до документа. А
+    // между ними есть на чём сорваться: модератор уже получал `permission-denied`
+    // на запросах отмены (разбор в шапке `cleanupCancellationRequests`). Любой
+    // такой отказ — и функция возвращает `false`, человек видит «не удалось», а
+    // снимков уже нет: объявление остаётся на витрине с битыми картинками, и
+    // видно это всем.
+    //
+    // Порядок развёрнут 27.12.2026 (аудит, пункт 13). Ошибаться надо в эту
+    // сторону: брошенные файлы подберёт недельная уборка ничьих снимков — она
+    // для того и есть, — а объявление с битыми картинками на витрине подобрать
+    // нечем.
+    //
+    // ⚠️ Отказ уборки файлов НЕ отменяет удаления: объявления уже нет, и
+    // возвращать `false` было бы неправдой. Тот же вывод в соседней
+    // `updateProperty`, где снимки убираются только после успешной записи.
+    if (property?.images) {
+      const cleanup = await deletePropertyImages(property.images)
+      if (cleanup.failed.length > 0) {
+        logger.warn(
+          `deleteProperty ${id}: объявления нет, но ${cleanup.failed.length} снимков осталось`,
+          cleanup.failed
+        )
+      }
+    }
+
     return true
   } catch (error) {
     logger.error('Error deleting property:', error)
@@ -429,29 +468,10 @@ export const deletePropertyImages = async (urls: string[]): Promise<ImageCleanup
   return result
 }
 
-/**
- * Retrieve all properties awaiting moderator approval
- * @returns {Promise<Property[]>} Array of pending properties, ordered by creation date (newest first)
- * @throws {Error} On Firestore query failure
- * @example
- * const pendingList = await getPendingProperties()
- */
-export const getPendingProperties = async (): Promise<Property[]> => {
-  try {
-    const q = query(
-      collection(db, COLLECTION_NAME),
-      where('status', '==', 'pending')
-    )
-    const snapshot = await getDocs(q)
-
-    return snapshot.docs
-      .map(mapDocToProperty)
-      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
-  } catch (error) {
-    logger.error('Error getting pending properties:', error)
-    return []
-  }
-}
+// getPendingProperties удалена 29.12.2026 (пункт 26 аудита). Единственным её
+// зовущим была модераторка, а та теперь отбирает ожидающие из полного списка
+// объявлений, который и так читает. Отдельный запрос к той же коллекции ради
+// подмножества — это было третье чтение `properties` за одно открытие.
 
 /**
  * Get all published properties for moderation
@@ -459,13 +479,15 @@ export const getPendingProperties = async (): Promise<Property[]> => {
  */
 export const getAllProperties = async (): Promise<Property[]> => {
   try {
-    const q = query(
-      collection(db, COLLECTION_NAME),
-      orderBy('createdAt', 'desc')
-    )
-    const snapshot = await getDocs(q)
+    const snapshot = await getDocs(collection(db, COLLECTION_NAME))
 
-    return snapshot.docs.map(mapDocToProperty)
+    // ⚠️ Тоже в памяти, и здесь это важнее всего: раздел называется «Все
+    // объявления», а `orderBy` тихо отдавал НЕ ВСЕ. Приложение в том же
+    // разделе сортировало в памяти (`moderation-service.ts`), так что списки
+    // у модератора на сайте и на телефоне расходились — причём молча.
+    return snapshot.docs
+      .map(mapDocToProperty)
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
   } catch (error) {
     logger.error('Error getting all properties:', error)
     return []
@@ -482,8 +504,14 @@ export const getPendingModerationCount = async (): Promise<number> => {
       collection(db, COLLECTION_NAME),
       where('status', '==', 'pending')
     )
-    const snapshot = await getDocs(q)
-    return snapshot.size
+    // ⚠️ `getCountFromServer`, а не `getDocs(...).size`. Раньше здесь
+    // СКАЧИВАЛИСЬ ПОЛНЫЕ документы объявлений — со всеми снимками, отзывами и
+    // описанием, — только чтобы посчитать их количество. И скачивались каждые
+    // тридцать секунд, пока у модератора открыта вкладка. Счёт стоит одно
+    // чтение на каждую тысячу записей вместо чтения на документ. Пункт 25
+    // аудита 2026-12-24.
+    const snapshot = await getCountFromServer(q)
+    return snapshot.data().count
   } catch (error) {
     logger.error('Error getting pending moderation count:', error)
     return 0
@@ -552,20 +580,14 @@ export const rejectProperty = async (id: string): Promise<boolean> => {
       await deletePropertyImages(data.images)
     }
 
-    // Брони удаляемого объявления уходят вместе с ним, а с ними и запросы на
-    // отмену. Раньше их чистил только deleteProperty, а отклонение оставляло
-    // висеть: в базе так осели брони, ссылающиеся на несуществующие объявления,
-    // и вкладка модерации показывала их с подписью «объявление удалено».
+    // Брони удаляемого объявления уходят вместе с ним. Раньше их чистил только
+    // deleteProperty, а отклонение оставляло висеть: в базе так осели брони,
+    // ссылающиеся на несуществующие объявления, и вкладка модерации показывала
+    // их с подписью «объявление удалено».
     const bookingsSnapshot = await getDocs(
       query(collection(db, 'bookings'), where('propertyId', '==', id))
     )
     for (const bookingDoc of bookingsSnapshot.docs) {
-      const requests = await getDocs(
-        query(collection(db, 'cancellationRequests'), where('bookingId', '==', bookingDoc.id))
-      )
-      for (const request of requests.docs) {
-        await deleteDoc(request.ref)
-      }
       await deleteDoc(bookingDoc.ref)
     }
 
@@ -675,47 +697,51 @@ export const deleteCommentFromProperty = async (
 // просмотры при одновременных заходах. Живой путь — `recordPropertyView` на
 // сервере, он использует атомарный increment Firestore.
 
-/**
- * Get all comments from all properties for moderation
- * @returns Promise<Array<{ comment; propertyId; propertyTitle; }>>
- */
 export interface CommentWithProperty {
   comment: Comment
   propertyId: string
   propertyTitle: string
 }
 
-export const getAllCommentsForModeration = async (): Promise<CommentWithProperty[]> => {
-  try {
-    const querySnapshot = await getDocs(
-      query(
-        collection(db, COLLECTION_NAME),
-        where('status', '==', 'active'),
-        limit(500) // Get active properties
-      )
-    )
+/**
+ * Отзывы для разбора — ИЗ УЖЕ ПРОЧИТАННЫХ объявлений, без своего запроса.
+ *
+ * ⚠️ Раньше это была выборка: `where('status','==','active')` с `limit(500)`.
+ * То есть модераторка читала коллекцию `properties` ТРИЖДЫ за одно открытие —
+ * ожидающие, активные ради отзывов и все подряд, — и ещё раз на каждое
+ * обновление списка. Пункт 26 аудита 2026-12-24.
+ *
+ * ⚠️ Заодно ушёл молчаливый предел в пятьсот (пункт 30). Он не отказывал и не
+ * предупреждал: стань активных объявлений больше пятисот — отзывы с остальных
+ * просто не попали бы в очередь, и узнать об этом было бы неоткуда. Замер
+ * 24.12.2026: 81 активное, запас шестикратный, то есть снова заряженное ружьё.
+ *
+ * ⚠️ Отбор по `status === 'active'` СОХРАНЁН и здесь. Он не случайный: отзывы
+ * разбирают у объявлений на витрине, а у снятых, отклонённых и черновиков их
+ * показывать незачем — модератор утонул бы в записях, которых никто не видит.
+ *
+ * Чистая функция: ни запросов, ни отказов. Отказ чтения остался в одном месте —
+ * у `getAllProperties`, которая модераторке нужна и так.
+ */
+export const commentsForModeration = (properties: Property[]): CommentWithProperty[] => {
+  const allComments: CommentWithProperty[] = []
 
-    const allComments: CommentWithProperty[] = []
+  for (const property of properties) {
+    if (property.status !== 'active') continue
 
-    for (const propertyDoc of querySnapshot.docs) {
-      const property = propertyDoc.data() as Property
-      const comments = property.comments || []
-
-      for (const comment of comments) {
-        allComments.push({
-          comment,
-          propertyId: propertyDoc.id,
-          propertyTitle: property.title?.az || property.title?.en || 'Unknown'
-        })
-      }
+    for (const comment of property.comments || []) {
+      allComments.push({
+        comment,
+        propertyId: property.id,
+        // Цепочка отступления — общая (`az → en → ru`), чтобы не расходилась с
+        // остальными местами. Язык сюда не передаётся: это служба, не экран.
+        // Пункт 34 аудита 2026-12-24.
+        propertyTitle: pickLocalized(property.title, 'az') || 'Unknown'
+      })
     }
-
-    // Sort by newest first
-    return allComments.sort((a, b) =>
-      new Date(b.comment.createdAt).getTime() - new Date(a.comment.createdAt).getTime()
-    )
-  } catch (error) {
-    logger.error('Error getting comments for moderation:', error)
-    return []
   }
+
+  return allComments.sort((a, b) =>
+    new Date(b.comment.createdAt).getTime() - new Date(a.comment.createdAt).getTime()
+  )
 }

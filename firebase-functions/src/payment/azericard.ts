@@ -8,6 +8,15 @@ import {
   type BoostPackage,
 } from '../boost/apply-boost';
 import {BOOST_PRICES, TIER_PRICES} from './prices';
+import {claimStateFor, grantAlreadyHappened} from './claim-state';
+// ⚠️ Из `generated`: файлы там порождаются из `core/src` на каждой сборке
+// (`scripts/sync-core.mjs`) и разойтись с подлинником не могут. Пункт 32.
+import {isTierActive} from '../generated/utils/premium-helper';
+// ⚠️ Подпись вынесена в общий модуль 27.12.2026: проверять её надо В ДВУХ
+// ветках колбэка — на успешном платеже и на возврате, — а пока она жила
+// внутри одной, во второй её просто не было. Разбор — в шапке модуля.
+import {buildMacSource, callbackSignatureValid, signWithPrivateKey} from '../utils/azericard-signature';
+import {ownedImagePath} from '../utils/storage-paths';
 import * as crypto from 'crypto';
 
 const AZERICARD_URL_TEST = 'https://testmpi.3dsecure.az/cgi-bin/cgi_link';
@@ -21,41 +30,6 @@ const MERCH_GMT = '+4';
 const CURRENCY = 'AZN';
 
 
-// MAC source: конкатенация "длина+значение" для каждого поля
-// Если значение пустое — добавляется "-" (по документации Azericard)
-function buildMacSource(fields: string[], params: Record<string, string>): string {
-  return fields.map(field => {
-    const val = params[field] ?? '';
-    return val === '' ? '-' : `${val.length}${val}`;
-  }).join('');
-}
-
-function normalizePem(pem: string): string {
-  // Firebase secrets may store newlines as literal \n — convert to real newlines
-  return pem.replace(/\\n/g, '\n');
-}
-
-function signWithPrivateKey(macSource: string, privateKeyPem: string): string {
-  const sign = crypto.createSign('RSA-SHA256');
-  sign.update(macSource, 'utf8');
-  return sign.sign(normalizePem(privateKeyPem), 'hex');
-}
-
-function verifyWithPublicKey(
-  fields: string[],
-  params: Record<string, string>,
-  psign: string,
-  publicKeyPem: string
-): boolean {
-  try {
-    const macSource = buildMacSource(fields, params);
-    const verify = crypto.createVerify('RSA-SHA256');
-    verify.update(macSource, 'utf8');
-    return verify.verify(normalizePem(publicKeyPem), psign, 'hex');
-  } catch {
-    return false;
-  }
-}
 
 function generateTimestamp(): string {
   const now = new Date();
@@ -94,13 +68,31 @@ async function deleteDraftWithImages(propertyId: string): Promise<void> {
     }
 
     const images: string[] = propDoc.data()?.images || [];
+    // Хозяин берётся из ДОКУМЕНТА, а не из адреса: адрес во власти того, кто
+    // подавал объявление, и ему доверять нельзя — см. шапку `ownedImagePath`.
+    const ownerId = String(propDoc.data()?.ownerId ?? '');
     await propDoc.ref.delete();
     const bucket = admin.storage().bucket();
     for (const url of images) {
+      // ⚠️ Прежде здесь стояло `url.match(/\/o\/(.+?)\?/)` без всякой проверки
+      // пути. Удаление идёт под сервис-аккаунтом, которому в хранилище можно
+      // всё, а список снимков пишет сам человек — то есть, вписав в свой
+      // черновик чужие адреса и отменив оплату, можно было стереть чужие
+      // фотографии навсегда. Аудит 2026-12-24, пункт 2.
+      const decision = ownedImagePath(url, ownerId);
+      if (decision.kind === 'unparsed') {
+        console.warn(`[Azericard] Снимок ${propertyId}: адрес не разобрался, файл остался:`, url);
+        continue;
+      }
+      if (decision.kind === 'foreign') {
+        console.warn(
+          `[Azericard] Снимок ${propertyId} лежит в ЧУЖОЙ папке — не трогаю: ` +
+          `${decision.path} (папка ${decision.folder || '—'}, владелец ${ownerId || '—'})`
+        );
+        continue;
+      }
       try {
-        const match = url.match(/\/o\/(.+?)\?/);
-        if (!match) continue;
-        await bucket.file(decodeURIComponent(match[1])).delete();
+        await bucket.file(decision.path).delete();
       } catch { /* файл уже удалён */ }
     }
   } catch (error) {
@@ -111,18 +103,21 @@ async function deleteDraftWithImages(propertyId: string): Promise<void> {
 /**
  * Действует ли у объявления платный тариф прямо сейчас.
  *
- * ⚠️ Копия правила `isTierActive` из `core/src/utils/premium-helper.ts`:
- * подмодуль `core` в сборку функций не тянут. Нужна и тариф, и непросроченная
- * дата — платный тариф без даты действующим не считается.
+ * ⚠️ Правило берётся из `generated`, а не переписывается здесь. Раньше это была
+ * копия `isTierActive` — пункт 32 аудита 2026-12-24. Приведение типа стоит в
+ * одном месте: из базы поля приходят как `unknown`, а правилу нужен свой вид.
  */
 function hasActivePaidTier(data: Record<string, unknown>): boolean {
   const tier = data.listingTier;
   if (tier !== 'vip' && tier !== 'premium') return false;
-  const raw = (tier === 'vip' ? data.vipExpiresAt : data.premiumExpiresAt) as string | undefined;
-  if (!raw) return false;
-  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T23:59:59.999Z` : raw;
-  const parsed = new Date(normalized);
-  return !Number.isNaN(parsed.getTime()) && parsed.getTime() > Date.now();
+  return isTierActive(
+    {
+      listingTier: tier,
+      premiumExpiresAt: data.premiumExpiresAt as string | undefined,
+      vipExpiresAt: data.vipExpiresAt as string | undefined
+    },
+    tier
+  );
 }
 
 // =========================================================
@@ -263,8 +258,19 @@ export const initiatePayment = functions
       ...(isBoost ? { boostCount } : { tier, duration }),
       amount,
       orderId,
-      // У подъёма всегда `true`: поднимают существующее объявление, и чистка
-      // черновика при неудаче к нему не относится ни при каком исходе.
+      // ⚠️ Поле пишется, но РЕШЕНИЙ ПО НЕМУ БОЛЬШЕ НЕ ПРИНИМАЕТСЯ НИГДЕ —
+      // проверено по всем трём хранилищам 29.12.2026. Остаётся как след того,
+      // что считалось верным в миг перехода в банк: по нему видно, продлением
+      // объявление считали или первой оплатой.
+      //
+      // ⚠️ Опираться на него нельзя, и это выстрадано. Он вычисляется ДО
+      // перехода в банк как «status === 'active'», а пока человек платит,
+      // статус может смениться: ночная функция `expirePaidTiers` переводит
+      // истёкшее в `inactive`. Поэтому и чистка черновика, и выбор статуса
+      // после оплаты смотрят на НЫНЕШНИЙ статус документа — см.
+      // `deleteDraftWithImages` выше и `apply-tier.ts`. Пункт 43 аудита.
+      //
+      // У подъёма всегда `true`: поднимают существующее объявление.
       isUpgrade: isBoost ? true : isUpgrade,
       status: 'awaiting_payment',
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -301,9 +307,14 @@ export const azericardCallback = functions
         if (!snap.empty) {
           const doc = snap.docs[0];
           const payment = doc.data();
-          if (!payment.isUpgrade) {
-            await deleteDraftWithImages(payment.propertyId);
-          }
+          // ⚠️ Условия `!payment.isUpgrade` здесь БОЛЬШЕ НЕТ, и это не упущение.
+          // Настоящая защита живёт внутри `deleteDraftWithImages`: она удаляет
+          // только документ со статусом `draft`, а всё остальное пропускает с
+          // записью в журнал. Условие снаружи осталось от прежнего устройства и
+          // читалось так, будто проверка живёт здесь, — а `isUpgrade` считался
+          // ещё при создании платежа и для скрытого объявления был ложным.
+          // Пункт 43 аудита 2026-12-24.
+          await deleteDraftWithImages(payment.propertyId);
           await doc.ref.update({ status: 'cancelled', cancelledAt: admin.firestore.FieldValue.serverTimestamp() });
         }
         res.redirect(`${frontendBase}/dashboard?payment=failed`);
@@ -312,6 +323,11 @@ export const azericardCallback = functions
       }
       return;
     }
+
+    // Ключ читается ЗДЕСЬ, до разбора тела: подпись нужна обеим веткам — и
+    // успешному платежу, и возврату. Раньше он читался ниже ветки возврата, и
+    // это было частью той же беды: проверить подпись в возврате было нечем.
+    const azericardPublicKey = process.env.AZERICARD_PUBLIC_KEY;
 
     const body = req.body as Record<string, string>;
     const { ORDER, ACTION, RC, APPROVAL, RRN, INT_REF, AMOUNT, TERMINAL, TRTYPE, P_SIGN } = body;
@@ -335,6 +351,61 @@ export const azericardCallback = functions
     // понижением. Разбор показывает такие платежи — `pnpm payments:stuck`.
     if (TRTYPE === '22') {
       if (ACTION === '0' && RC === '00') {
+        // ⚠️⚠️ **ПОДПИСЬ ПРОВЕРЯЕТСЯ И ЗДЕСЬ.** До 27.12.2026 не проверялась
+        // вовсе: ветка возврата снимала тариф и подъём и выходила через
+        // `return` ДО проверки, которая стояла ниже с пометкой «только для
+        // успешных транзакций».
+        //
+        // Чего это стоило. Адрес колбэка публичный и входа не требует, а
+        // `initiatePayment` возвращает номер заказа прямо в браузер покупателю.
+        // То есть запрос `TRTYPE=22 ACTION=0 RC=00 ORDER=<номер>` снимал у
+        // человека оплаченное — безвозвратно и без всякой проверки, кто его
+        // прислал. Удерживала только неизвестность восьмизначного номера, а это
+        // не защита.
+        //
+        // ⚠️ Поля подписи взяты ТЕ ЖЕ, что у успешного платежа: какими полями
+        // банк подписывает именно возврат, нами не выяснено. Если он подпишет
+        // иначе, настоящий возврат сюда не пройдёт — и это выбрано сознательно.
+        // Отказать настоящему возврату значит оставить человеку тариф, который
+        // он вернул: беда видимая, поправимая вручную и записанная в платёж
+        // ниже. Принять поддельный — значит отнять оплаченное у постороннего,
+        // и поправить это нечем.
+        const callbackParams = {
+          AMOUNT,
+          TERMINAL,
+          APPROVAL: APPROVAL ?? '',
+          RRN: RRN ?? '',
+          INT_REF: INT_REF ?? '',
+        };
+
+        if (!azericardPublicKey) {
+          console.error('[Azericard] ВОЗВРАТ без ключа проверки — не принимаю. ORDER:', ORDER);
+          res.redirect(`${frontendBase}/dashboard?payment=error`);
+          return;
+        }
+
+        if (!callbackSignatureValid(callbackParams, P_SIGN, azericardPublicKey)) {
+          console.error(
+            '[Azericard] ВОЗВРАТ С НЕГОДНОЙ ПОДПИСЬЮ — оплаченное НЕ снято. ORDER:', ORDER
+          );
+          // Метим сам платёж, чтобы разбор увидел: либо это чьё-то нападение,
+          // либо банк подписывает возврат другими полями и починка нужна здесь.
+          // Молча отказать нельзя — настоящий возврат так и потерялся бы.
+          const suspect = await admin.firestore()
+            .collection('payments')
+            .where('orderId', '==', ORDER)
+            .limit(1)
+            .get();
+          if (!suspect.empty) {
+            await suspect.docs[0].ref.update({
+              reversalUnverified: true,
+              reversalUnverifiedAt: admin.firestore.FieldValue.serverTimestamp(),
+            });
+          }
+          res.redirect(`${frontendBase}/dashboard?payment=error`);
+          return;
+        }
+
         const reversalQuery = await admin.firestore()
           .collection('payments')
           .where('orderId', '==', ORDER)
@@ -382,8 +453,11 @@ export const azericardCallback = functions
       return;
     }
 
-    // Верификация подписи Azericard (MPI public key) — только для успешных транзакций
-    const azericardPublicKey = process.env.AZERICARD_PUBLIC_KEY;
+    // Верификация подписи Azericard (MPI public key) на успешном платеже.
+    //
+    // ⚠️ Возврат (TRTYPE=22) проверяется ОТДЕЛЬНО и ВЫШЕ: он уходит из функции
+    // своим `return` и сюда не доходит. Прежняя пометка «только для успешных
+    // транзакций» описывала не замысел, а дыру — см. разбор в той ветке.
     if (ACTION === '0' && RC === '00') {
       // Нечем проверить подпись — значит платёж не принимается.
       //
@@ -397,53 +471,112 @@ export const azericardCallback = functions
         return;
       }
 
-      const cbFields = ['AMOUNT', 'TERMINAL', 'APPROVAL', 'RRN', 'INT_REF'];
       const cbParams = { AMOUNT, TERMINAL, APPROVAL: APPROVAL ?? '', RRN: RRN ?? '', INT_REF: INT_REF ?? '' };
-      const macSource = buildMacSource(cbFields, cbParams);
-      const normalizedKey = normalizePem(azericardPublicKey);
 
-      console.log('[Azericard][DEBUG] ORDER:', ORDER);
-      console.log('[Azericard][DEBUG] MAC source:', macSource);
-      console.log('[Azericard][DEBUG] P_SIGN received (first 40):', P_SIGN?.substring(0, 40));
-      console.log('[Azericard][DEBUG] P_SIGN length:', P_SIGN?.length);
-      console.log('[Azericard][DEBUG] Key first line:', normalizedKey.split('\n')[0]);
-      console.log('[Azericard][DEBUG] Key last line:', normalizedKey.split('\n').filter(Boolean).slice(-1)[0]);
-      console.log('[Azericard][DEBUG] Key total lines:', normalizedKey.split('\n').filter(Boolean).length);
-
-      const isValidHex = verifyWithPublicKey(cbFields, cbParams, P_SIGN, azericardPublicKey);
-      console.log('[Azericard][DEBUG] Verify hex:', isValidHex);
-
-      // Попробуем base64 на случай если банк шлёт в base64
-      let isValidBase64 = false;
-      try {
-        const psignHex = Buffer.from(P_SIGN, 'base64').toString('hex');
-        isValidBase64 = verifyWithPublicKey(cbFields, cbParams, psignHex, azericardPublicKey);
-      } catch { /* не base64 */ }
-      console.log('[Azericard][DEBUG] Verify base64→hex:', isValidBase64);
-
-      if (!isValidHex && !isValidBase64) {
+      // ⚠️ Здесь стояли восемь записей `[DEBUG]` — исходник MAC, начало и длина
+      // подписи, строки ключа — и писались они при КАЖДОЙ успешной оплате.
+      // Временная отладка от 15.10.2026; убраны 27.12.2026 (аудит, пункт 44).
+      // Понадобится снова — включать на время разбора, а не держать в бою.
+      if (!callbackSignatureValid(cbParams, P_SIGN, azericardPublicKey)) {
         console.error('[Azericard] Invalid P_SIGN on success for ORDER:', ORDER);
         res.redirect(`${frontendBase}/dashboard?payment=error`);
         return;
       }
     }
 
-    // Ищем запись о платеже
-    const paymentQuery = await admin.firestore()
+    // ⚠️⚠️ **ЗАХВАТ ПЛАТЕЖА. Выдавать оплаченное вправе ровно один вызов.**
+    //
+    // Прежде здесь стоял запрос `orderId == … and status == 'awaiting_payment'`,
+    // а статус менялся на `completed` уже ПОСЛЕ выдачи. Это ЧТЕНИЕ, а не
+    // захват: два одновременных POST — повтор браузера, двойная отправка формы,
+    // повторная доставка от банка — оба находили запись в ожидании и оба
+    // доходили до выдачи. Для подъёма это удвоенный пакет за одну оплату, для
+    // тарифа — как лягут чтения.
+    //
+    // У магазинов такой щели нет: там номер покупки захватывается через
+    // `claimRef.create()`, который падает на занятом документе
+    // (`verify-play-purchase.ts`, `verify-apple-purchase.ts`). Здесь ключ —
+    // сама запись платежа, поэтому захват делается транзакцией: прочитать
+    // состояние и перевести в `processing` одним неделимым действием.
+    // Аудит 2026-12-24, пункт 9.
+    //
+    // ⚠️ Отбор по статусу УБРАН из запроса намеренно: нам нужно отличать «такого
+    // заказа нет» от «его уже взяли в работу». С фильтром оба случая выглядели
+    // одинаково — «записи нет».
+    const byOrder = await admin.firestore()
       .collection('payments')
       .where('orderId', '==', ORDER)
-      .where('status', '==', 'awaiting_payment')
       .limit(1)
       .get();
 
-    if (paymentQuery.empty) {
+    if (byOrder.empty) {
       console.error('[Azericard] Payment record not found for ORDER:', ORDER);
       res.redirect(`${frontendBase}/dashboard?payment=error`);
       return;
     }
 
-    const paymentDoc = paymentQuery.docs[0];
-    const payment = paymentDoc.data();
+    const paymentDoc = byOrder.docs[0];
+
+    /**
+     * Что делать с этим платежом.
+     *
+     * `claimed` — захватили мы, выдаём.
+     * `resume`  — захватил прошлый вызов и умер, не дойдя до конца. Доводим:
+     *             невыданное отнимает у человека деньги, а повторная выдача в
+     *             худшем случае прибавит лишний день. Ошибаемся в сторону
+     *             покупателя — тот же выбор, что у магазинов.
+     * `already` — уже выдано, отвечаем успехом и ничего не трогаем.
+     * `stale`   — платёж в состоянии, из которого выдавать нечего (отменён,
+     *             протух, возвращён). Прежний фильтр по статусу вёл себя так же.
+     */
+    const claim = await admin.firestore().runTransaction(async (tx) => {
+      const snap = await tx.get(paymentDoc.ref);
+      const data = snap.data() ?? {};
+      const state = claimStateFor(data.status);
+
+      if (state === 'claimed') {
+        tx.update(paymentDoc.ref, {
+          status: 'processing',
+          claimedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+      }
+      return {state, data};
+    });
+
+    if (claim.state === 'already') {
+      console.log('[Azericard] Повторный колбэк по уже выданному заказу:', ORDER);
+      res.redirect(`${frontendBase}/dashboard?payment=success`);
+      return;
+    }
+
+    if (claim.state === 'stale') {
+      console.error(
+        '[Azericard] Колбэк по платежу в негодном состоянии. ORDER:', ORDER,
+        'статус:', claim.data.status
+      );
+      res.redirect(`${frontendBase}/dashboard?payment=error`);
+      return;
+    }
+
+    if (claim.state === 'resume') {
+      // Захват был, выдача могла и состояться — признак тот же, что у магазинов:
+      // СЛЕД выдачи, а не сама отметка. Есть след — значит упало уже после, и
+      // остаётся только дописать статус.
+      if (grantAlreadyHappened(claim.data)) {
+        await paymentDoc.ref.update({
+          status: 'completed',
+          completedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        console.warn('[Azericard] Выдача была, статус дописан задним числом. ORDER:', ORDER);
+        res.redirect(`${frontendBase}/dashboard?payment=success`);
+        return;
+      }
+      console.error(
+        '[Azericard] Платёж захвачен, но оплаченное НЕ выдано — довожу до конца. ORDER:', ORDER
+      );
+    }
+
+    const payment = claim.data;
 
     /** Деньги взяты, а выдать оказалось нечему. Ставится ниже, читается разбором. */
     let needsRefund = false;
@@ -522,21 +655,31 @@ export const azericardCallback = functions
           res.redirect(`${frontendBase}/dashboard?payment=error`);
           return;
         }
-        await applyBoostPackage({
+        const {boostedAt, remaining} = await applyBoostPackage({
           propertyId: payment.propertyId,
           count: payment.boostCount as BoostPackage,
           ownerId: payment.userId,
           source: 'azericard',
         });
+        // ⚠️ СЛЕД ВЫДАЧИ пишется СРАЗУ, отдельной записью, а не вместе с
+        // итоговым статусом ниже. По нему доведение отличает «захватили и
+        // умерли до выдачи» от «выдали и умерли после». Умри функция между
+        // выдачей и итоговой записью — без следа повтор начислил бы пакет
+        // второй раз. Так же устроены магазины: `claimRef.update({applied:
+        // true, boostedAt})` сразу после начисления.
+        await paymentDoc.ref.update({boostedAt, remaining});
       } else {
         // Тариф, срок и статус ставит общая функция: ровно то же делает покупка
         // через Google Play. Подпись банка проверена выше — это единственное, что
         // отличает два пути.
-        const {applied} = await applyPaidTier({
+        const {applied, expiryDate} = await applyPaidTier({
           propertyId: payment.propertyId,
           tier: payment.tier,
           duration: payment.duration,
         });
+
+        // След выдачи — сразу, по той же причине, что у подъёма выше.
+        if (applied) await paymentDoc.ref.update({expiryDate});
 
         // ⚠️ Объявление исчезло между оплатой и колбэком. Деньги уже списаны,
         // отказывать поздно, бросать нельзя (платёж остался бы в
@@ -574,9 +717,8 @@ export const azericardCallback = functions
         failedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
 
-      if (!payment.isUpgrade) {
-        await deleteDraftWithImages(payment.propertyId);
-      }
+      // Защита — внутри `deleteDraftWithImages`, см. разбор выше по файлу.
+      await deleteDraftWithImages(payment.propertyId);
 
       res.redirect(`${frontendBase}/dashboard?payment=failed`);
     }

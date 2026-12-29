@@ -3,6 +3,7 @@
 import {Link} from '@/lib/navigation'
 import {useAuth, useLanguage} from '@/components/providers'
 import {InlineSpinner} from '@/components'
+import {IMAGE_INPUT_ACCEPT} from '@/services/file-validation'
 import type {ProfileFormProps} from '../hooks/use-profile-form'
 
 /**
@@ -35,7 +36,7 @@ export function ProfileTab({form}: {form: ProfileFormProps}) {
             <div className="profile-photo-upload-row">
               <label className="btn btn-ghost btn-sm profile-photo-btn">
                 {language === 'en' ? 'Choose photo' : language === 'ru' ? 'Выбрать фото' : 'Şəkil seç'}
-                <input type="file" accept="image/*" className="profile-photo-input" onChange={(event) => form.onPhotoChange(event.target.files?.[0] || null)} />
+                <input type="file" accept={IMAGE_INPUT_ACCEPT} className="profile-photo-input" onChange={(event) => form.onPhotoChange(event.target.files?.[0] || null)} />
               </label>
               {form.avatar && <button type="button" className="btn btn-ghost btn-sm" onClick={form.onPhotoRemove}>{language === 'en' ? 'Remove' : language === 'ru' ? 'Удалить' : 'Sil'}</button>}
             </div>

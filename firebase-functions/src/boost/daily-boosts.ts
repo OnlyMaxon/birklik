@@ -1,5 +1,9 @@
 import {admin} from '../firebase-admin';
 import {BOOSTS} from './apply-boost';
+// ⚠️ Из `generated`, а не копией рядом. Файлы там ПОРОЖДАЮТСЯ из `core/src` на
+// каждой сборке (`scripts/sync-core.mjs`), разойтись с подлинником им не с чем.
+// Раньше оба правила были переписаны здесь руками — пункт 32 аудита 2026-12-24.
+import {isOnDisplay} from '../generated/utils/display';
 
 /**
  * Ежедневный расход пакетов подъёма: по одному подъёму в сутки, пока счётчик не
@@ -42,24 +46,21 @@ const ABANDONED_DAYS = 90;
  */
 type DocumentFields = Record<string, unknown>;
 
-/** Истёк ли платный тариф. ⚠️ Копия правила из `core/src/utils/premium-helper.ts`. */
-function isTierExpired(data: DocumentFields): boolean {
-  const tier = data.listingTier;
-  if (tier !== 'vip' && tier !== 'premium') return false;
-  const raw = (tier === 'vip' ? data.vipExpiresAt : data.premiumExpiresAt) as string | undefined;
-  if (!raw) return true;
-  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T23:59:59.999Z` : raw;
-  const parsed = new Date(normalized);
-  return Number.isNaN(parsed.getTime()) || parsed.getTime() <= Date.now();
-}
-
 /**
- * Стоит ли объявление на витрине. ⚠️ Копия `isOnDisplay` из общего пакета:
- * подмодуль `core` в сборку функций не тянут.
+ * Документ Firestore — к виду, который понимают общие правила.
+ *
+ * ⚠️ Приведение типа стоит В ОДНОМ месте намеренно. Из базы поля приходят как
+ * `unknown`, а правилам нужен `listingTier` своего вида; раскидай мы приведение
+ * по вызовам — каждое стало бы отдельным местом, где можно соврать о форме
+ * документа. Здесь же видно, ЧТО именно мы обещаем правилам.
  */
-function isOnDisplay(data: DocumentFields): boolean {
-  if (data.status !== 'active') return false;
-  return !isTierExpired(data);
+function asListing(data: DocumentFields): Parameters<typeof isOnDisplay>[0] {
+  return {
+    status: data.status as 'active' | undefined,
+    listingTier: data.listingTier as 'standard' | 'vip' | 'premium' | undefined,
+    premiumExpiresAt: data.premiumExpiresAt as string | undefined,
+    vipExpiresAt: data.vipExpiresAt as string | undefined
+  };
 }
 
 export interface DailyBoostResult {
@@ -122,7 +123,7 @@ export async function runDailyBoosts(): Promise<DailyBoostResult> {
       continue;
     }
 
-    if (!isOnDisplay(property.data() ?? {})) {
+    if (!isOnDisplay(asListing(property.data() ?? {}))) {
       // `createdAt` лежит отметкой времени Firestore, но у записи, поправленной
       // руками, может оказаться и строкой — разбираем оба вида, как это делает
       // `ageInHours` в чистке.

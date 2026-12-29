@@ -1367,3 +1367,33 @@
     overflow: visible;
   }
 }
+
+/* Раздел «Донесения»: чем кончилась подача объявления.
+   Три строки на карточку — обстановка, ход подачи и причина отказа. */
+.sub-line {
+  margin: 0.2rem 0 0;
+  font-size: 0.8rem;
+  color: var(--gray-600);
+}
+
+.sub-error {
+  margin: 0.45rem 0 0;
+  padding: 0.5rem 0.65rem;
+  border-radius: 8px;
+  background: var(--red-50, #fef2f2);
+  color: var(--red-700, #b91c1c);
+  font-size: 0.8rem;
+  /* Текст приходит от нашего же кода и бывает длинным («Invalid file type…
+     Got: image/heic»). Переносим по словам и разрешаем рвать длинное слово:
+     иначе карточка растягивает всю страницу вбок. */
+  overflow-wrap: anywhere;
+}
+
+/* Строка обозревателя — самое длинное, что тут бывает, и самое неважное.
+   Приглушаем и не даём ей распирать карточку. */
+.sub-device {
+  margin: 0.35rem 0 0;
+  font-size: 0.72rem;
+  color: var(--gray-500);
+  overflow-wrap: anywhere;
+}

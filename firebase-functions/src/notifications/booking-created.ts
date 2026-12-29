@@ -1,4 +1,5 @@
 import {admin} from '../firebase-admin';
+import {notifyModerators} from './moderators';
 
 /**
  * Уведомление о новой заявке на бронь — владельцу объявления и всем модераторам.
@@ -108,22 +109,15 @@ export async function notifyBookingCreated(
     );
   }
 
-  // Модераторы — по полю в профиле. Настоящее право живёт в заявке токена, и
-  // список по полю может оказаться неполным; из заявки его не достать, и
-  // ровно так же ищет адресатов рассылка жалоб на комментарии. Кто попал в
-  // модераторы скриптом `set-moderator.js`, тому поле выставлено.
-  const moderators = await db.collection('users').where('isModerator', '==', true).get();
   const title = await propertyTitle(propertyId);
 
-  for (const moderator of moderators.docs) {
-    // Себе уведомление не шлём: модератор, забронировавший сам или получивший
-    // бронь на своё объявление, получил бы два письма об одном событии.
-    if (moderator.id === booking.ownerId || moderator.id === booking.userId) continue;
-
-    writes.push(
-      moderator.ref.collection('notifications').add({
+  // Поиск модераторов и запись им в ленту — в общей `notifyModerators`.
+  // ⚠️ Себе уведомление не шлём: модератор, забронировавший сам или получивший
+  // бронь на своё объявление, получил бы два письма об одном событии.
+  writes.push(
+    notifyModerators(
+      {
         ...base,
-        userId: moderator.id,
         // Тип тот же, `booking`: экран уведомлений умеет его показывать, и
         // заводить ради модератора отдельный вид значило бы править разбор в
         // двух приложениях сразу. Отличает его текст.
@@ -135,9 +129,10 @@ export async function notifyBookingCreated(
         // заявку, которую модератор получил как владелец, от присланной ему
         // для присмотра — а кнопки «принять/отклонить» есть только у первой.
         forModerator: true,
-      })
-    );
-  }
+      },
+      {except: [booking.ownerId as string | undefined, booking.userId as string | undefined]}
+    )
+  );
 
   await Promise.all(writes);
 }

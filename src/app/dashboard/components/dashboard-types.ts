@@ -25,6 +25,5 @@ export interface ListingFormState {
   locationCategory: LocationCategory
   locationTags: string[]
   city: string
-  contactEmail: string
   contactPhone: string
 }

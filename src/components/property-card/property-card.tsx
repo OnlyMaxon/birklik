@@ -10,6 +10,8 @@ import { Property, Language } from '@birklik/core/types'
 import { isTierActive } from '@birklik/core/utils/premium-helper'
 import { cities, districtLabel } from '@birklik/core/data'
 import * as logger from '../../services/logger'
+import {NO_IMAGE_PLACEHOLDER} from '@/lib/images'
+import {pickLocalized} from '@birklik/core/utils/localized'
 
 interface PropertyCardProps {
   property: Property
@@ -40,7 +42,12 @@ export const PropertyCard = React.memo<PropertyCardProps>(({
     setIsFavorited(isPropertyFavorited(property.favorites, user?.id ?? ''))
   }, [user?.id, property.favorites])
 
-  const getLocalizedText = (text: Partial<Record<Language, string>>) => text[language] || text.az || text.en || ''
+  // ⚠️ Правило «каким языком показать» — из ядра. Оно было написано здесь и ещё
+  // в одиннадцати местах, причём в приложении копии расходились между собой:
+  // объявление с пустым `az` и заполненным `en` на сайте показывало английский,
+  // а в приложении — пустую строку. Пункт 34 аудита 2026-12-24.
+  const getLocalizedText = (text: Partial<Record<Language, string>>) =>
+    pickLocalized(text, language)
 
   const locationLabel = (() => {
     if (property.city) {
@@ -93,7 +100,7 @@ export const PropertyCard = React.memo<PropertyCardProps>(({
     <div className="property-card">
       <Link to={`/property/${property.id}`} className="property-image">
         <OptimizedImage
-          src={property.images?.[0] || 'https://via.placeholder.com/400x300?text=No+Image'}
+          src={property.images?.[0] || NO_IMAGE_PLACEHOLDER}
           alt={getLocalizedText(property.title)}
           width={900}
           height={563}

@@ -30,6 +30,18 @@ import {createNotification} from './create-notification'
  * чужие отзывы и выставить оценку на чужом объявлении.
  */
 
+/**
+ * Сколько отзывов выдержит один документ объявления.
+ *
+ * Считано от предела Firestore в 1 МиБ: отзыв со всеми полями — около 2,2 КБ,
+ * значит 200 штук это ≈440 КБ, меньше половины. Остальное место нужно описанию
+ * на трёх языках, адресам снимков и карте оценок. Разбор — у места проверки.
+ */
+const MAX_COMMENTS_PER_PROPERTY = 200
+
+/** Сколько отзывов и ответов оставит один человек одному объявлению. */
+const MAX_COMMENTS_PER_USER = 5
+
 export type InteractionResult<T extends object = object> =
   | ({success: true} & T)
   | {success: false; error: string}
@@ -63,9 +75,56 @@ export interface Actor {
  * настоящую грязь, пусть сообщит. Повторные жалобы на одно и то же уже
  * отсекаются проверкой в `reportComment`.
  */
-async function blockedRefusal(uid: string): Promise<{success: false; error: string} | null> {
+export async function blockedRefusal(uid: string): Promise<{success: false; error: string} | null> {
   const user = await getDoc<{blocked?: boolean}>('users', uid)
   return user?.blocked === true ? {success: false, error: 'blocked'} : null
+}
+
+/**
+ * Хватит ли документу места на ещё один отзыв или ответ.
+ *
+ * ⚠️⚠️ **Это не борьба со спамом, а защита самого документа.** Отзывы лежат
+ * массивом ВНУТРИ объявления, а у документа Firestore жёсткий предел — 1 МиБ.
+ * Отзыв по схеме допускает 2000 знаков, с полями выходит около 2,2 КБ, то есть
+ * примерно 450 штук исчерпывают документ. Дальше он перестаёт принимать записи
+ * ВООБЩЕ: правка владельцем, модерация, `applyPaidTier` после оплаты,
+ * `applyBoostPackage`, даже отметка «в избранном». Деньги списаны — тариф
+ * поставить некуда.
+ *
+ * Пределов не было никаких: ни на число, ни на одного человека. Оценку ставит
+ * только проживавший, а отзыв писал кто угодно и сколько угодно раз.
+ * Аудит 2026-12-24, пункт 5.
+ *
+ * ⚠️ Считаются И ОТВЕТЫ: они лежат в том же массиве, вложенными в отзыв, и вес
+ * документа растят так же. Проверка общая для обоих путей — `addComment` здесь
+ * и `addReplyAction` в `actions.ts`, — потому что пока она жила в одном, второй
+ * шёл мимо. Ровно так же получилось с подписью платежа.
+ *
+ * ⚠️ Отказ возвращается КОДОМ, а не пустотой: интерфейс обязан назвать причину.
+ * Молча не сработавшая кнопка — это уже случившаяся беда (HEIC в подаче).
+ */
+export function commentCapacityRefusal(
+  comments: Comment[] | undefined,
+  uid: string
+): {success: false; error: string} | null {
+  const all = comments || []
+  const total = all.reduce((sum, comment) => sum + 1 + (comment.replies?.length || 0), 0)
+  if (total >= MAX_COMMENTS_PER_PROPERTY) {
+    return {success: false, error: 'comments-full'}
+  }
+
+  const own = all.reduce(
+    (sum, comment) =>
+      sum +
+      (comment.userId === uid ? 1 : 0) +
+      (comment.replies || []).filter(reply => reply.userId === uid).length,
+    0
+  )
+  if (own >= MAX_COMMENTS_PER_USER) {
+    return {success: false, error: 'comment-limit-user'}
+  }
+
+  return null
 }
 
 export async function addComment(
@@ -84,6 +143,11 @@ export async function addComment(
     getUserProfile(actor.uid)
   ])
   if (!property) return {success: false, error: 'property-not-found'}
+
+  // Хватит ли документу места. Проверяется по УЖЕ прочитанному объявлению —
+  // лишнего запроса нет. Разбор — в шапке `commentCapacityRefusal`.
+  const noRoom = commentCapacityRefusal(property.comments, actor.uid)
+  if (noRoom) return noRoom
 
   const newComment: Comment = {
     id: `${Date.now()}_${actor.uid}`,

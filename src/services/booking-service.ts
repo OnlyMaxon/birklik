@@ -1,6 +1,6 @@
-import { auth, db } from '../lib/firebase/client'
-import { collection, doc, query, where, getDocs, getDoc, updateDoc, deleteDoc, QueryConstraint } from 'firebase/firestore'
-import { Booking } from '@birklik/core/types'
+import { db } from '../lib/firebase/client'
+import { collection, doc, query, where, getDocs, getDoc, updateDoc, deleteDoc } from 'firebase/firestore'
+import { Booking, Language } from '@birklik/core/types'
 import * as logger from './logger'
 
 const COLLECTION_NAME = 'bookings'
@@ -81,7 +81,13 @@ export const getAllBookings = async (): Promise<Booking[]> => {
  * @example
  * const cancelled = await cancelBooking('booking_555')
  */
-export const cancelBooking = async (bookingId: string): Promise<{success: boolean; requestId?: string}> => {
+export const cancelBooking = async (
+  bookingId: string,
+  // ⚠️ Язык понадобился здесь потому, что текст уведомления теперь собирает
+  // сервер, а не эта функция. Раньше заголовок был зашит по-английски — то есть
+  // азербайджанец получал «Cancellation Request». Пункт 22 аудита 2026-12-24.
+  language: Language = 'az'
+): Promise<{success: boolean; status?: 'cancelled' | 'cancellation_requested'}> => {
   try {
     const docRef = doc(db, COLLECTION_NAME, bookingId)
     const booking = await getDoc(docRef)
@@ -94,27 +100,17 @@ export const cancelBooking = async (bookingId: string): Promise<{success: boolea
 
     if (bookingData.status === 'pending') {
       await updateDoc(docRef, { status: 'cancelled' })
-      return { success: true }
+      return { success: true, status: 'cancelled' }
     }
 
-    // Approved bookings: create a cancellation request for the owner to review
-    const { createCancellationRequest } = await import('./cancellation-service')
-    const { createCancellationRequestNotification } = await import('./notifications-service')
-
-    const requestId = await createCancellationRequest(
-      bookingId,
-      bookingData.propertyId,
-      bookingData.ownerId,
-      bookingData.userId,
-      bookingData.userName,
-      bookingData.userEmail,
-      bookingData.checkInDate,
-      bookingData.checkOutDate
-    )
-
-    if (!requestId) {
-      return { success: false }
-    }
+    // ⚠️ Отдельного документа запроса БОЛЬШЕ НЕТ. Настоящее состояние и раньше
+    // жило в самой брони — `status: 'cancellation_requested'`, — а сайт вдобавок
+    // заводил запись в `cancellationRequests` с именем и почтой гостя внутри.
+    // Читателей у той коллекции не было ни на одной площадке: её только
+    // записывали и подчищали, а в боевой базе так осело 52 висящих документа,
+    // пока их не убрали. Приложение её не создавало вовсе. Замер 24.12.2026: 0
+    // документов — то есть переносить было нечего. Пункт 23 аудита.
+    const { sendNotification } = await import('./notifications-service')
 
     // Статус брони помечается сразу. Раньше запрос создавался, а сама бронь
     // оставалась 'approved': гость видел «Запрос отправлен» только до
@@ -122,23 +118,11 @@ export const cancelBooking = async (bookingId: string): Promise<{success: boolea
     // владелец в своём списке ничего особенного не замечал.
     await updateDoc(docRef, { status: 'cancellation_requested' })
 
-    await createCancellationRequestNotification(bookingData.ownerId, {
-      type: 'cancellationRequest',
-      title: '❌ Cancellation Request',
-      message: `${bookingData.userName} requested to cancel their booking`,
-      bookingId,
-      propertyId: bookingData.propertyId,
-      requesterName: bookingData.userName,
-      requesterEmail: bookingData.userEmail,
-      checkInDate: bookingData.checkInDate,
-      checkOutDate: bookingData.checkOutDate,
-      relatedId: bookingId,
-      relatedUserName: bookingData.userName,
-      actionUrl: `/dashboard?tab=cancellationRequests`,
-      read: false
-    })
+    // Имя и почту просящего сервер берёт из самой брони — прислать сюда чужое
+    // имя больше нельзя.
+    await sendNotification({kind: 'cancellationRequest', language, bookingId})
 
-    return { success: true, requestId }
+    return { success: true, status: 'cancellation_requested' }
   } catch (error) {
     logger.error('Error cancelling booking:', error)
     return { success: false }
@@ -251,7 +235,16 @@ export const editBooking = async (
       return null
     }
 
-    const allowedFields = ['checkInDate', 'checkOutDate', 'nights', 'totalPrice']
+    // ⚠️ Принимаются ТОЛЬКО даты. `nights` и `totalPrice` в этом списке стояли,
+    // и это была та же беда, что в пункте 10: срок и деньги приезжали готовыми
+    // от вызывающего, а правила Firestore разрешают модератору менять ровно эти
+    // четыре ключа, НЕ сверяя их между собой (`firestore.rules`). Выходило, что
+    // бронь можно было объявить однодневной за один манат, растянув её на
+    // месяц. Слабее пункта 10 лишь тем, что сюда допущены только владелец
+    // объявления и модератор. Пункт 19 аудита 2026-12-24.
+    //
+    // Срок и сумма считаются ниже, от дат, и перебить их снаружи нельзя.
+    const allowedFields = ['checkInDate', 'checkOutDate']
     const filteredUpdates = Object.fromEntries(
       Object.entries(updates).filter(([key]) => allowedFields.includes(key))
     )
@@ -301,18 +294,15 @@ export const editBooking = async (
       (new Date(checkOutDate).getTime() - new Date(checkInDate).getTime()) / 86_400_000
     )
 
-    if (filteredUpdates.nights === undefined) {
-      filteredUpdates.nights = nights
-    }
+    filteredUpdates.nights = nights
 
     // Ставка берётся из самой брони, а не из объявления: цена объявления с тех пор
     // могла измениться, а договаривались по той, что записана здесь.
-    if (
-      filteredUpdates.totalPrice === undefined
-      && nights !== existing.nights
-      && existing.nights > 0
-      && typeof existing.totalPrice === 'number'
-    ) {
+    //
+    // ⚠️ Если пересчитать не от чего — у старой брони нет `nights` или
+    // `totalPrice` — сумма остаётся прежней. Это осознанно: выдумать ставку
+    // неоткуда, а записать сюда ноль значило бы молча обнулить деньги.
+    if (nights !== existing.nights && existing.nights > 0 && typeof existing.totalPrice === 'number') {
       filteredUpdates.totalPrice = Math.round((existing.totalPrice / existing.nights) * nights)
     }
 
@@ -355,67 +345,14 @@ export const resolveCancellationRequest = async (
     const status = approve ? ('cancelled' as const) : ('approved' as const)
     await updateDoc(docRef, { status })
 
-    // Документ запроса закрываем следом. Если его нет — бронь всё равно уже
-    // переведена, и оставлять её в подвешенном состоянии хуже.
-    const { getCancellationRequestByBooking, approveCancellationRequest, rejectCancellationRequest } =
-      await import('./cancellation-service')
-    const request = await getCancellationRequestByBooking(bookingId)
-    if (request) {
-      if (approve) await approveCancellationRequest(request.id)
-      else await rejectCancellationRequest(request.id)
-    }
+    // ⚠️ Закрывать тут больше нечего: состояние целиком в самой брони. Раньше
+    // следом правился документ в `cancellationRequests` — коллекция, которую
+    // никто не читал. Пункт 23 аудита 2026-12-24.
 
     return { id: bookingId, ...existing, status }
   } catch (error) {
     logger.error('Error resolving cancellation request:', error)
     return null
-  }
-}
-
-/**
- * Убирает запросы отмены, привязанные к брони.
- *
- * Запросы уходят вместе с бронью: иначе они ссылаются в пустоту, нигде не
- * показываются и просто лежат в базе — так однажды накопилось 52 документа.
- *
- * Вынесено в отдельную функцию со своим catch намеренно. Это уборка, и её отказ
- * не должен отменять главное действие. Раньше поиск шёл прямо в deleteBooking, и
- * исключение отсюда обрывало удаление целиком: модератор жал «Удалить бронь»,
- * получал permission-denied на запросах отмены, а бронь оставалась на месте.
- *
- * ⚠️ Firestore проверяет правила по УСЛОВИЯМ запроса, а не по тому, что он вернёт.
- * Ветки правила для гостя и владельца смотрят в поля документа, поэтому те же
- * поля обязаны стоять и в самом запросе — поиска по одному bookingId им мало.
- * Ветка модератора данных документа не касается и такого ограничения не требует.
- */
-const cleanupCancellationRequests = async (
-  bookingId: string,
-  booking: Omit<Booking, 'id'>
-): Promise<void> => {
-  const user = auth.currentUser
-  if (!user) return
-
-  try {
-    const constraints: QueryConstraint[] = [where('bookingId', '==', bookingId)]
-
-    const token = await user.getIdTokenResult()
-    if (token.claims.moderator !== true) {
-      if (booking.ownerId === user.uid) {
-        constraints.push(where('ownerId', '==', user.uid))
-      } else if (booking.userId === user.uid) {
-        constraints.push(where('guestId', '==', user.uid))
-      } else {
-        // Ни гость, ни владелец, ни модератор — читать запросы отмены нечем.
-        return
-      }
-    }
-
-    const requests = await getDocs(query(collection(db, 'cancellationRequests'), ...constraints))
-    for (const request of requests.docs) {
-      await deleteDoc(request.ref)
-    }
-  } catch (error) {
-    logger.warn('Could not clean up cancellation requests for booking', error)
   }
 }
 
@@ -426,14 +363,13 @@ const cleanupCancellationRequests = async (
  */
 export const deleteBooking = async (bookingId: string): Promise<boolean> => {
   try {
-    const docRef = doc(db, COLLECTION_NAME, bookingId)
-    const snapshot = await getDoc(docRef)
-
-    if (snapshot.exists()) {
-      await cleanupCancellationRequests(bookingId, snapshot.data() as Omit<Booking, 'id'>)
-    }
-
-    await deleteDoc(docRef)
+    // ⚠️ Подчищать связанные запросы отмены больше не нужно: коллекции
+    // `cancellationRequests` нет — пункт 23 аудита 2026-12-24. Раньше её поиск
+    // стоял прямо здесь и ронял удаление целиком: модератор жал «Удалить
+    // бронь», получал permission-denied на запросах отмены, а бронь оставалась
+    // на месте. Потом поиск вынесли в отдельную функцию со своим catch, а
+    // теперь ушла и она.
+    await deleteDoc(doc(db, COLLECTION_NAME, bookingId))
     return true
   } catch (error) {
     logger.error('Error deleting booking:', error)

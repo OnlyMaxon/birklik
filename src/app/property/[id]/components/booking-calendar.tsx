@@ -5,6 +5,7 @@ import {useAuth, useLanguage} from '@/components/providers'
 import {InlineSpinner} from '@/components'
 import {useNavigate} from '@/lib/navigation'
 import type {Booking} from '@birklik/core/types'
+import type {OccupiedRange} from '../queries'
 import {createBookingAction} from '../actions'
 import {buildCalendarCells, getTodayISO} from '../lib/calendar'
 
@@ -18,7 +19,7 @@ import {buildCalendarCells, getTodayISO} from '../lib/calendar'
  */
 const BLOCKING_STATUSES: ReadonlyArray<Booking['status']> = ['approved', 'pending']
 
-const blocksDate = (booking: Booking, dateISO: string): boolean =>
+const blocksDate = (booking: OccupiedRange, dateISO: string): boolean =>
   BLOCKING_STATUSES.includes(booking.status)
   && dateISO >= booking.checkInDate
   && dateISO < booking.checkOutDate
@@ -30,7 +31,7 @@ interface BookingCalendarProps {
   isActive?: boolean
   unavailableFrom?: string
   unavailableTo?: string
-  bookings: Booking[]
+  bookings: OccupiedRange[]
   isAuthenticated: boolean
   initialHasBooked: boolean
 }

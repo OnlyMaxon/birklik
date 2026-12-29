@@ -14,6 +14,7 @@ import {
   TIER_PRICES
 } from '@birklik/core/data'
 import type {Amenity, ListingTier, PropertyType} from '@birklik/core/types'
+import {IMAGE_INPUT_ACCEPT} from '@/services/file-validation'
 import {DEFAULT_COORDINATES, type ListingFormState} from './dashboard-types'
 
 const LocationMap = dynamic(
@@ -226,16 +227,6 @@ export function ListingEditor({
           </div>
           <div className="form-section-body">
             <div className="form-grid">
-              <div className="form-group">
-                <label>Email *</label>
-                <input
-                  type="email"
-                  value={newListing.contactEmail}
-                  onChange={(e) => setNewListing({...newListing, contactEmail: e.target.value})}
-                  placeholder="your@email.com"
-                  required
-                />
-              </div>
               <div className="form-group">
                 <label>Telefon *</label>
                 <input
@@ -693,7 +684,7 @@ export function ListingEditor({
               <input
                 type="file"
                 multiple
-                accept="image/*"
+                accept={IMAGE_INPUT_ACCEPT}
                 onChange={(e) => setSelectedFiles(prev => [...prev, ...Array.from(e.target.files || [])])}
               />
               {selectedFiles.length > 0 && (

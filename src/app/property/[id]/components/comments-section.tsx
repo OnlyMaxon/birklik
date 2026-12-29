@@ -24,6 +24,23 @@ export function CommentsSection({propertyId, initialComments, currentUserId, isA
   const [isPostingReply, setIsPostingReply] = React.useState(false)
   const [reportModal, setReportModal] = React.useState<{isOpen: boolean; commentId: string; commentText: string} | null>(null)
 
+  /**
+   * Отказ — человеческим языком.
+   *
+   * ⚠️ Общий для отзыва и ответа: причины у них одни и те же, а два разных
+   * текста на одну причину разъехались бы на первой же правке.
+   *
+   * ⚠️ Неизвестная причина получает общий текст, а НЕ молчание. Молчание здесь
+   * уже стоило дорого в другом месте: при подаче объявления отказ показывался
+   * без причины, и человек 22.12.2026 двадцать раз подряд повторил одно и то же.
+   */
+  const commentRefusalText = (error: string): string => {
+    if (error === 'blocked') return t.errors.blocked
+    if (error === 'comments-full') return t.errors.commentsFull
+    if (error === 'comment-limit-user') return t.errors.commentLimitUser
+    return t.errors.commentFailed
+  }
+
   const formatDate = (value?: string) => {
     if (!value) return '-'
     const date = new Date(value)
@@ -39,13 +56,16 @@ export function CommentsSection({propertyId, initialComments, currentUserId, isA
     if (result.success) {
       setComments(prev => [...prev, result.comment])
       setNewComment('')
-    } else if (result.error === 'blocked') {
-      // ⚠️ Раньше любой отказ здесь проглатывался молча: кнопка нажималась,
-      // комментарий не появлялся, и объяснения не было никакого. Для
-      // заблокированного это выглядело бы поломкой сайта — а блокировку мы
-      // решили объяснять. Сообщением, а не полосой: так же поступает соседний
-      // виджет оценки, и два разных способа в одном месте были бы хуже.
-      alert(t.errors.blocked)
+    } else {
+      // ⚠️ Раньше здесь разбирался ТОЛЬКО `blocked`, а всякий иной отказ
+      // проглатывался молча: кнопка нажималась, отзыв не появлялся, объяснения
+      // не было никакого. Это ровно та беда, что случилась с подачей
+      // объявления: 22.12.2026 человек двадцать раз подряд получил «не
+      // удалось», не узнав, что отвергнут HEIC с айфона.
+      //
+      // Теперь разбираются все известные причины, а неизвестная получает общий
+      // текст. Молчания не остаётся ни в одном случае.
+      alert(commentRefusalText(result.error))
     }
     setIsPostingComment(false)
   }
@@ -66,6 +86,10 @@ export function CommentsSection({propertyId, initialComments, currentUserId, isA
       setComments(prev => prev.map(c => c.id === parentCommentId ? {...c, replies: [...(c.replies || []), result.reply]} : c))
       setReplyText('')
       setReplyingToId(null)
+    } else {
+      // Ответ глотал отказ так же, как отзыв: ни блокировку, ни предел человек
+      // не видел. Текст общий для обоих — причины у них одни и те же.
+      alert(commentRefusalText(result.error))
     }
     setIsPostingReply(false)
   }

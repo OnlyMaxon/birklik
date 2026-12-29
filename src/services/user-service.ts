@@ -1,4 +1,4 @@
-import { collection, getDocs } from 'firebase/firestore'
+import { collection, doc, getDoc, getDocs } from 'firebase/firestore'
 import { db } from '../lib/firebase/client'
 import {toImageApiUrl} from '../lib/images'
 
@@ -38,6 +38,39 @@ export const getAllUsers = async (): Promise<UserRecord[]> => {
       .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
   } catch {
     return []
+  }
+}
+
+/**
+ * Имя, почта и телефон одного человека — для модератора.
+ *
+ * ⚠️ Почему понадобилось отдельное чтение. Почта владельца раньше лежала в
+ * самом объявлении (`owner.email`), а `properties` читаются ВСЕМИ: почты всех
+ * 81 арендодателей выгружались одним запросом без входа. Из документа
+ * объявления поле убрано (пункт 21 аудита 2026-12-24), и модераторский экран
+ * берёт её оттуда, где ей и место, — из профиля.
+ *
+ * Права на это у модератора уже были: `users/{userId}` разрешено читать
+ * владельцу профиля и модератору (`firestore.rules`). Новых прав не заводилось.
+ *
+ * ⚠️ Отказ возвращается как `null`, и экран показывает прочерк. Молча подставить
+ * пустую строку нельзя: модератор решил бы, что почты у человека нет, тогда как
+ * на деле её просто не прочитали.
+ */
+export const getUserContacts = async (
+  userId: string
+): Promise<{name: string; email: string; phone: string} | null> => {
+  try {
+    const snapshot = await getDoc(doc(db, 'users', userId))
+    if (!snapshot.exists()) return null
+    const data = snapshot.data() as Partial<UserRecord>
+    return {
+      name: data.name || '',
+      email: data.email || '',
+      phone: data.phone || ''
+    }
+  } catch {
+    return null
   }
 }
 

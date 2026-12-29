@@ -7,11 +7,12 @@ import L from 'leaflet'
 import { useLanguage } from '@/components/providers'
 import { Property, Language } from '@birklik/core/types'
 import { cities, districtLabel } from '@birklik/core/data'
-import {toImageApiUrl} from '@/lib/images'
+import {toImageApiUrl, NO_IMAGE_PLACEHOLDER} from '@/lib/images'
 import {BASEMAP_ATTRIBUTION, BASEMAP_URL} from './basemap'
 import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png'
 import markerIcon from 'leaflet/dist/images/marker-icon.png'
 import markerShadow from 'leaflet/dist/images/marker-shadow.png'
+import {pickLocalized} from '@birklik/core/utils/localized'
 
 // Fix for default markers in react-leaflet
 delete (L.Icon.Default.prototype as any)._getIconUrl
@@ -66,7 +67,12 @@ export const PropertyMap: React.FC<PropertyMapProps> = ({
     import('leaflet/dist/leaflet.css')
   }, [])
 
-  const getLocalizedText = (text: Partial<Record<Language, string>>) => text[language] || text.az || text.en || ''
+  // ⚠️ Правило «каким языком показать» — из ядра. Оно было написано здесь и ещё
+  // в одиннадцати местах, причём в приложении копии расходились между собой:
+  // объявление с пустым `az` и заполненным `en` на сайте показывало английский,
+  // а в приложении — пустую строку. Пункт 34 аудита 2026-12-24.
+  const getLocalizedText = (text: Partial<Record<Language, string>>) =>
+    pickLocalized(text, language)
 
   const mapActionLabels = {
     google: 'Google Maps',
@@ -127,7 +133,7 @@ export const PropertyMap: React.FC<PropertyMapProps> = ({
             <Popup>
               <div className="map-popup">
                 <img
-                  src={toImageApiUrl(property.images?.[0]) || 'https://via.placeholder.com/400x300?text=No+Image'}
+                  src={toImageApiUrl(property.images?.[0]) || NO_IMAGE_PLACEHOLDER}
                   alt={getLocalizedText(property.title)}
                   className="popup-image"
                 />

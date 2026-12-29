@@ -14,11 +14,19 @@ import {PropertyMapSection} from './property-map-section'
 import {moreFilterOptions, nearFilterOptions, cityLocationOptions, getOptionLabel, cities, districtLabel} from '@birklik/core/data'
 import {cityLandingPath} from '@/lib/city-landing'
 import {isTierActive} from '@birklik/core/utils/premium-helper'
-import type {Booking, Language, Property} from '@birklik/core/types'
+import type {Language, Property} from '@birklik/core/types'
+import type {OccupiedRange} from '../queries'
+import {pickLocalized} from '@birklik/core/utils/localized'
 
 interface PropertyDetailsProps {
   property: Property
-  bookings: Booking[]
+  /**
+   * ⚠️ Занятые промежутки, а НЕ брони целиком. Этот компонент клиентский, и всё
+   * переданное в него уезжает в разметку публичной страницы — то есть видно
+   * любому без входа. Контакты гостей сюда не попадают с 27.12.2026, разбор — в
+   * шапке `OccupiedRange`.
+   */
+  bookings: OccupiedRange[]
   similarProperties: Property[]
   isAuthenticated: boolean
   isOwner: boolean
@@ -56,7 +64,12 @@ export function PropertyDetails({
 }: PropertyDetailsProps) {
   const {language, t} = useLanguage()
 
-  const getLocalizedText = (text: Partial<Record<Language, string>>) => text[language] || text.az || text.en || ''
+  // ⚠️ Правило «каким языком показать» — из ядра. Оно было написано здесь и ещё
+  // в одиннадцати местах, причём в приложении копии расходились между собой:
+  // объявление с пустым `az` и заполненным `en` на сайте показывало английский,
+  // а в приложении — пустую строку. Пункт 34 аудита 2026-12-24.
+  const getLocalizedText = (text: Partial<Record<Language, string>>) =>
+    pickLocalized(text, language)
 
   const currencySymbol = (code: string) => (code === 'AZN' ? '₼' : code)
 

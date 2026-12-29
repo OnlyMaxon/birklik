@@ -4,19 +4,26 @@ import React from 'react'
 import {useSearchParams, Link, useNavigate} from '@/lib/navigation'
 import {InlineSpinner, ListingRowsSkeleton} from '@/components'
 import {useLanguage} from '@/components/providers'
-import { getPendingProperties, deleteCommentFromProperty, getAllCommentsForModeration, CommentWithProperty, getAllProperties, deleteProperty, rejectProperty, getAllBookings, deleteBooking, editBooking, BookingConflictError } from '@/services'
-import { createListingRejectedNotification } from '@/services/notifications-service'
+import { deleteCommentFromProperty, commentsForModeration, CommentWithProperty, getAllProperties, deleteProperty, rejectProperty, getAllBookings, deleteBooking, editBooking, BookingConflictError } from '@/services'
+import { sendNotification } from '@/services/notifications-service'
 import { getAllReports, closeReport } from '@/services/report-service'
 import { getAllUsers, getEmailVerifiedMap, UserRecord } from '@/services/user-service'
 import { getRevenueMonths } from '@/services/revenue-service'
+import { getClientErrorReports, type ClientErrorReport } from '@/services/diagnostics-service'
+import * as logger from '@/services/logger'
 import { setUserBlocked } from '@/services/block-service'
 import { Language, Property, CommentReport, Booking, MonthlyRevenue } from '@birklik/core/types'
 import { cities, districtLabel } from '@birklik/core/data'
 import { ReportsTab } from './reports-tab'
+import {NO_IMAGE_PLACEHOLDER} from '@/lib/images'
+import {pickLocalized} from '@birklik/core/utils/localized'
 
 // ⚠️ `reports` — это ЖАЛОБЫ на комментарии, так было с самого начала. Месячный
 // отчёт пришлось назвать иначе, иначе адрес `?tab=reports` вёл бы в два места.
-type ModerationTab = 'posts' | 'comments' | 'reports' | 'allListings' | 'bookings' | 'people' | 'monthlyReports'
+// ⚠️ `submissions` — донесения о том, чем кончилась ПОДАЧА объявления. Третье
+// слово с корнем «отчёт» в этом файле, поэтому названо иначе совсем: `reports`
+// уже заняты жалобами, `monthlyReports` — месячным сводом.
+type ModerationTab = 'posts' | 'comments' | 'reports' | 'allListings' | 'bookings' | 'people' | 'monthlyReports' | 'submissions'
 
 // Статусы броней берём из самих данных, а не из типа Booking: часть старых записей
 // лежит со статусом 'active', которого в типе нет.
@@ -63,6 +70,9 @@ export const ModerationQueue: React.FC = () => {
    */
   const [emailVerified, setEmailVerified] = React.useState<Record<string, boolean>>({})
   const [emailCheckFailed, setEmailCheckFailed] = React.useState(false)
+  const [submissionReports, setSubmissionReports] = React.useState<ClientErrorReport[]>([])
+  const [submissionsFailed, setSubmissionsFailed] = React.useState(false)
+  const [submissionsOnlyErrors, setSubmissionsOnlyErrors] = React.useState(true)
   const [userSearch, setUserSearch] = React.useState('')
   const [selectedUser, setSelectedUser] = React.useState<UserRecord | null>(null)
   // Блокировка человека. Окно подтверждения отдельное от окна профиля:
@@ -92,18 +102,34 @@ export const ModerationQueue: React.FC = () => {
   const loadPendingListings = React.useCallback(async () => {
     setIsLoading(true)
     setError('')
-    const [listings, comments, reports, allProps, users, bookings, revenue, verified] = await Promise.all([
-      getPendingProperties(),
-      getAllCommentsForModeration(),
+    // ⚠️ `properties` читается РОВНО ОДИН РАЗ. Раньше здесь стояло три запроса к
+    // той же коллекции: ожидающие, активные ради отзывов и все подряд — и так
+    // на каждое открытие модераторки и каждое обновление списка. Ожидающие и
+    // отзывы выводятся из полного списка ниже, своих запросов им не нужно.
+    // Пункт 26 аудита 2026-12-24.
+    const [reports, allProps, users, bookings, revenue, verified, submissions] = await Promise.all([
       getAllReports(),
       getAllProperties(),
       getAllUsers(),
       getAllBookings(),
       getRevenueMonths(),
-      getEmailVerifiedMap()
+      getEmailVerifiedMap(),
+      // ⚠️ Отказ оборачивается ЗДЕСЬ, а не внутри службы. Вокруг `Promise.all`,
+      // а не `allSettled`: брось эта выборка исключение — не загрузилась бы вся
+      // страница модерации. А глотать отказ нельзя, иначе «читать не дали» и
+      // «донесений нет» выглядят одинаково. Та же пара, что у выручки и у
+      // проверки почты ниже.
+      getClientErrorReports()
+        .then(items => ({items, failed: false}))
+        .catch(error => {
+          logger.error('Не удалось прочитать донесения о подаче:', error)
+          return {items: [] as ClientErrorReport[], failed: true}
+        })
     ])
-    setPendingListings(listings)
-    setAllComments(comments)
+    // Ожидающие — отбором из того же списка. Порядок сохраняется: он уже
+    // выстроен в `getAllProperties`, свежие сверху.
+    setPendingListings(allProps.filter(property => property.status === 'pending'))
+    setAllComments(commentsForModeration(allProps))
     setAllReports(reports)
     setAllListings(allProps)
     setAllUsers(users)
@@ -112,6 +138,8 @@ export const ModerationQueue: React.FC = () => {
     setRevenueFailed(revenue.failed)
     setEmailVerified(verified.map)
     setEmailCheckFailed(verified.failed)
+    setSubmissionReports(submissions.items)
+    setSubmissionsFailed(submissions.failed)
     setIsLoading(false)
   }, [])
 
@@ -276,17 +304,10 @@ export const ModerationQueue: React.FC = () => {
     try {
       // Send rejection notification to owner
       if (selectedPropertyForReject.ownerId) {
-        await createListingRejectedNotification(selectedPropertyForReject.ownerId, {
-          type: 'listingRejected',
-          title: language === 'en' ? 'Listing Rejected' : language === 'ru' ? 'Объявление отклонено' : 'Elan rədd edildi',
-          message: language === 'en' 
-            ? `Your listing has been rejected: ${rejectReason}`
-            : language === 'ru'
-            ? `Ваше объявление было отклонено: ${rejectReason}`
-            : `Elanınız rədd edildi: ${rejectReason}`,
-          read: false,
+        await sendNotification({
+          kind: 'listingRejected',
+          language,
           propertyId: selectedPropertyForReject.id,
-          propertyTitle: getLocalizedText(selectedPropertyForReject.title),
           rejectionReason: rejectReason
         })
       }
@@ -310,7 +331,12 @@ export const ModerationQueue: React.FC = () => {
     }
   }
 
-  const getLocalizedText = (text: Partial<Record<Language, string>>) => text[language] || text.az || text.en || ''
+  // ⚠️ Правило «каким языком показать» — из ядра. Оно было написано здесь и ещё
+  // в одиннадцати местах, причём в приложении копии расходились между собой:
+  // объявление с пустым `az` и заполненным `en` на сайте показывало английский,
+  // а в приложении — пустую строку. Пункт 34 аудита 2026-12-24.
+  const getLocalizedText = (text: Partial<Record<Language, string>>) =>
+    pickLocalized(text, language)
 
   const isTierExpired = (expiresAt?: string) => !!expiresAt && new Date(expiresAt) < new Date()
 
@@ -390,6 +416,17 @@ export const ModerationQueue: React.FC = () => {
             >
               {t.moderation.reportsTab}
             </button>
+            <button
+              className={`tab-btn ${activeTab === 'submissions' ? 'active' : ''}`}
+              onClick={() => setActiveTab('submissions')}
+            >
+              {/*
+                В числе — только ОТКАЗЫ, по той же мысли, что у броней: число на
+                вкладке означает «сколько дел». Успешные подачи здесь нужны как
+                знаменатель и видны переключателем внутри.
+              */}
+              {language === 'en' ? 'Submissions' : language === 'ru' ? 'Донесения' : 'Göndərmələr'} ({submissionReports.filter(r => r.outcome === 'error').length})
+            </button>
           </div>
 
           {error && <div className="error-message">{error}</div>}
@@ -406,7 +443,7 @@ export const ModerationQueue: React.FC = () => {
               <div className="moderation-list">
                 {pendingListings.map((listing) => (
                   <article key={listing.id} className="moderation-item card">
-                    <img src={listing.images?.[0] || 'https://via.placeholder.com/400x300?text=No+Image'} alt={getLocalizedText(listing.title)} className="moderation-image" />
+                    <img src={listing.images?.[0] || NO_IMAGE_PLACEHOLDER} alt={getLocalizedText(listing.title)} className="moderation-image" />
 
                     <div className="moderation-content">
                       <div className="ml-title-row">
@@ -656,7 +693,7 @@ export const ModerationQueue: React.FC = () => {
                       return (
                         <article key={listing.id} className="moderation-item card">
                           <img
-                            src={listing.images?.[0] || 'https://via.placeholder.com/400x300?text=No+Image'}
+                            src={listing.images?.[0] || NO_IMAGE_PLACEHOLDER}
                             alt={getLocalizedText(listing.title)}
                             className="moderation-image"
                           />
@@ -1053,6 +1090,142 @@ export const ModerationQueue: React.FC = () => {
               getLocalizedText={getLocalizedText}
               formatDate={formatDate}
             />
+          ) : activeTab === 'submissions' ? (
+            // SUBMISSIONS TAB — чем кончилась подача объявления
+            //
+            // ⚠️ Раздел появился 27.12.2026, и вот почему. Донесения писались с
+            // ноября, но СМОТРЕТЬ их было негде: ни экрана, ни выборки — только
+            // консоль Firebase. Из-за этого 22 декабря двадцать отказов подряд
+            // (HEIC с айфона) пролежали незамеченными, пока их не нашли руками.
+            // Диагностика, которую никто не видит, диагностикой не является.
+            <div>
+              <div className="ml-toolbar">
+                <div className="ml-status-filters">
+                  <button
+                    type="button"
+                    className={`ml-filter-btn ${submissionsOnlyErrors ? 'active' : ''}`}
+                    onClick={() => setSubmissionsOnlyErrors(true)}
+                  >
+                    {language === 'en' ? 'Failures' : language === 'ru' ? 'Отказы' : 'Uğursuzluqlar'} ({submissionReports.filter(r => r.outcome === 'error').length})
+                  </button>
+                  <button
+                    type="button"
+                    className={`ml-filter-btn ${submissionsOnlyErrors ? '' : 'active'}`}
+                    onClick={() => setSubmissionsOnlyErrors(false)}
+                  >
+                    {language === 'en' ? 'All' : language === 'ru' ? 'Все' : 'Hamısı'} ({submissionReports.length})
+                  </button>
+                </div>
+              </div>
+
+              {/* Отказ чтения показываем, а не прячем: пустой список и «читать
+                  не дали» для глаза неразличимы. */}
+              {submissionsFailed && (
+                <div className="error-message">
+                  {language === 'en'
+                    ? 'Could not read submission reports.'
+                    : language === 'ru'
+                      ? 'Не удалось прочитать донесения о подаче.'
+                      : 'Göndərmə hesabatlarını oxumaq mümkün olmadı.'}
+                </div>
+              )}
+
+              {(() => {
+                const userById = new Map(allUsers.map(person => [person.id, person]))
+                const rows = submissionReports.filter(
+                  report => !submissionsOnlyErrors || report.outcome === 'error'
+                )
+
+                if (rows.length === 0) return (
+                  <div className="moderation-empty card">
+                    <p>
+                      {language === 'en' ? 'No reports.' : language === 'ru' ? 'Донесений нет.' : 'Hesabat yoxdur.'}
+                    </p>
+                  </div>
+                )
+
+                return (
+                  <div className="moderation-list">
+                    {rows.map(report => {
+                      // Кто подавал. Человек называет код по телефону — значит
+                      // обратный звонок должен быть возможен и отсюда.
+                      const person = report.uid ? userById.get(report.uid) : undefined
+                      const photos = report.photosTotal === undefined
+                        ? '—'
+                        : `${report.photosDone ?? '?'} / ${report.photosTotal}`
+                      const seconds = report.durationMs === undefined
+                        ? '—'
+                        : `${Math.round(report.durationMs / 1000)} ${language === 'en' ? 's' : language === 'ru' ? 'с' : 'san'}`
+
+                      return (
+                        <article key={report.code} className="moderation-comment card">
+                          <div className="mb-head">
+                            <div className="mb-guest">
+                              <strong>{report.code}</strong>
+                              <span className="mb-contact">
+                                {person
+                                  ? [person.name || '—', person.phone, person.email].filter(Boolean).join(' · ')
+                                  : report.uid
+                                    ? `${language === 'en' ? 'account removed' : language === 'ru' ? 'учётка удалена' : 'hesab silinib'} · ${report.uid}`
+                                    : (language === 'en' ? 'not signed in' : language === 'ru' ? 'без входа' : 'girişsiz')}
+                              </span>
+                            </div>
+                            <span className={`mb-status mb-status--${report.outcome === 'error' ? 'rejected' : 'approved'}`}>
+                              {report.outcome === 'error'
+                                ? (language === 'en' ? 'Failed' : language === 'ru' ? 'Отказ' : 'Uğursuz')
+                                : (language === 'en' ? 'Success' : language === 'ru' ? 'Успех' : 'Uğurlu')}
+                            </span>
+                          </div>
+
+                          <p className="sub-line">
+                            {[
+                              report.createdAt ? formatDate(report.createdAt) : '—',
+                              report.source || '—',
+                              report.appVersion ? `v${report.appVersion}` : null,
+                              report.platform,
+                              report.osVersion
+                            ].filter(Boolean).join(' · ')}
+                          </p>
+
+                          <p className="sub-line">
+                            {language === 'en' ? 'Step' : language === 'ru' ? 'Шаг' : 'Mərhələ'}: {report.step || '—'}
+                            {' · '}
+                            {language === 'en' ? 'Photos' : language === 'ru' ? 'Снимки' : 'Şəkillər'}: {photos}
+                            {' · '}
+                            {language === 'en' ? 'Time' : language === 'ru' ? 'Время' : 'Vaxt'}: {seconds}
+                            {/* Повторы отправки — тот самый счётчик, по которому
+                                видно, помогает ли починка загрузки. Он есть
+                                только в сборках приложения с 1.0.18. */}
+                            {report.retries !== undefined && (
+                              <>
+                                {' · '}
+                                {language === 'en' ? 'Retries' : language === 'ru' ? 'Повторов' : 'Təkrar'}: {report.retries}
+                                {report.retryCode ? ` (${report.retryCode})` : ''}
+                              </>
+                            )}
+                          </p>
+
+                          {report.outcome === 'error' && (
+                            <p className="sub-error">
+                              <strong>{report.errorCode || report.errorName || '—'}</strong>
+                              {report.errorMessage ? ` — ${report.errorMessage}` : ''}
+                            </p>
+                          )}
+
+                          {report.propertyId && (
+                            <p className="sub-line">
+                              {language === 'en' ? 'Listing' : language === 'ru' ? 'Объявление' : 'Elan'}: {report.propertyId}
+                            </p>
+                          )}
+
+                          {report.device && <p className="sub-device">{report.device}</p>}
+                        </article>
+                      )
+                    })}
+                  </div>
+                )
+              })()}
+            </div>
           ) : null
           }
           </div>

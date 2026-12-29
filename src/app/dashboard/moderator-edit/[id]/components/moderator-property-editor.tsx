@@ -6,9 +6,12 @@ import { useParams, useNavigate } from '@/lib/navigation'
 import { useAuth, useLanguage } from '@/components/providers'
 import {CityLocationPicker, FormPageSkeleton, InlineSpinner} from '@/components'
 import { propertyTypes, amenitiesList, moreFilterOptions, nearFilterOptions } from '@birklik/core/data'
-import { resolveCityQuery } from '@birklik/core/data'
+import { pricesFromDaily, resolveCityQuery } from '@birklik/core/data'
+import { localizedText } from '@birklik/core/utils/localized'
 import { Language, PropertyType, District, Amenity, Property, ListingTier, LocationCategory, ListingStatus } from '@birklik/core/types'
 import { getPropertyById, updateProperty } from '@/services'
+import { IMAGE_INPUT_ACCEPT } from '@/services/file-validation'
+import {pickLocalized} from '@birklik/core/utils/localized'
 
 const DEFAULT_COORDINATES = {lat: 40.4093, lng: 49.8671}
 const LocationMap = dynamic(
@@ -56,7 +59,6 @@ export const ModeratorPropertyEditor: React.FC = () => {
     locationCategory: 'rayon' as LocationCategory,
     locationTags: [] as string[],
     city: '',
-    contactEmail: '',
     contactPhone: '',
     status: 'pending' as ListingStatus,
     isActive: true,
@@ -105,7 +107,6 @@ export const ModeratorPropertyEditor: React.FC = () => {
         locationCategory: prop.locationCategory || 'rayon',
         locationTags: prop.locationTags || [],
         city: prop.city || 'Baku',
-        contactEmail: prop.owner.email || '',
         contactPhone: prop.owner.phone || '',
         status: prop.status || 'pending',
         isActive: prop.isActive !== false,
@@ -130,8 +131,12 @@ export const ModeratorPropertyEditor: React.FC = () => {
   const isEnglish = language === 'en'
   const isRussian = language === 'ru'
 
+  // ⚠️ Правило «каким языком показать» — из ядра. Оно было написано здесь и ещё
+  // в одиннадцати местах, причём в приложении копии расходились между собой:
+  // объявление с пустым `az` и заполненным `en` на сайте показывало английский,
+  // а в приложении — пустую строку. Пункт 34 аудита 2026-12-24.
   const getLocalizedText = (text: Partial<Record<Language, string>>) =>
-    text[language] || text.az || text.en || ''
+    pickLocalized(text, language)
 
   const getLocalizedOptionLabel = React.useCallback(
     (option: { key: string } | string): string => {
@@ -331,12 +336,17 @@ export const ModeratorPropertyEditor: React.FC = () => {
     const selectedDistrict = (form.locationTags.length > 0 ? form.locationTags[0] : 'baku') as District
 
     const updates: Partial<Property> = {
-      title: { az: form.title, en: form.title },
-      description: { az: form.description, en: form.description },
+      // ⚠️ Все три языка, через общую `localizedText`. Здесь писались только
+      // `az` и `en`, а `updateDoc` заменяет вложенную карту ЦЕЛИКОМ — значит
+      // правка модератором с сайта убирала из документа ключ `ru`, который
+      // туда положила правка с телефона. Пункт 17 аудита 2026-12-24.
+      title: localizedText(form.title),
+      description: localizedText(form.description),
       type: form.type as PropertyType,
       district: selectedDistrict,
-      address: { az: form.address, en: form.address },
-      price: { daily, weekly: daily * 6, monthly: daily * 24, currency: 'AZN' },
+      address: localizedText(form.address),
+      // Множители — из ядра, пункт 33 аудита 2026-12-24.
+      price: pricesFromDaily(daily),
       rooms: Number(form.rooms),
       minGuests: Number(form.minGuests) || 1,
       maxGuests: Number(form.maxGuests) || 2,
@@ -348,7 +358,9 @@ export const ModeratorPropertyEditor: React.FC = () => {
       locationTags: form.locationTags,
       city: form.city,
       coordinates: coords,
-      owner: { name: property.owner.name, phone: form.contactPhone, email: form.contactEmail },
+      // Почта в объявление не пишется — см. пункт 21 аудита 2026-12-24 и шапку
+      // `withoutOwnerEmail` в `src/app/property/[id]/queries.ts`.
+      owner: { name: property.owner.name, phone: form.contactPhone },
       status: form.status,
       isActive: form.isActive,
       // Кто правит. Нужно журналу изменений тарифа: триггер на сервере видит,
@@ -588,16 +600,6 @@ export const ModeratorPropertyEditor: React.FC = () => {
                 </div>
                 <div className="form-section-body">
                   <div className="form-grid">
-                    <div className="form-group">
-                      <label>Email *</label>
-                      <input
-                        type="email"
-                        value={form.contactEmail}
-                        onChange={e => setForm(prev => ({ ...prev, contactEmail: e.target.value }))}
-                        placeholder="your@email.com"
-                        required
-                      />
-                    </div>
                     <div className="form-group">
                       <label>Telefon *</label>
                       <input
@@ -1070,7 +1072,7 @@ export const ModeratorPropertyEditor: React.FC = () => {
                     <input
                       type="file"
                       multiple
-                      accept="image/*"
+                      accept={IMAGE_INPUT_ACCEPT}
                       onChange={e => handleNewFilesAdd(e.target.files)}
                     />
                     {newFiles.length > 0 && (

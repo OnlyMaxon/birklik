@@ -13,12 +13,15 @@ import {admin} from '../firebase-admin';
  * кнопке приложения. Здесь только применяем то, за что заплатили.
  */
 
-/** Пакеты подъёма. ⚠️ Копия `BoostPackage` из `core/src/data/pricing.ts`. */
-export type BoostPackage = 1 | 3 | 5 | 10;
+// ⚠️ Пакеты подъёма переехали в `generated`: они порождаются из
+// `core/src/data/pricing.ts` на каждой сборке и разойтись с подлинником не
+// могут. Раньше и тип, и проверка были переписаны здесь руками — пункт 32
+// аудита 2026-12-24. Вывозим их дальше, чтобы зовущие не меняли путь ввоза.
+import {isBoostPackage} from '../generated/data/pricing';
+import type {BoostPackage} from '../generated/data/pricing';
 
-export function isBoostPackage(value: unknown): value is BoostPackage {
-  return value === 1 || value === 3 || value === 5 || value === 10;
-}
+export {isBoostPackage};
+export type {BoostPackage};
 
 /** Коллекция со счётчиками незакончившихся пакетов. Ключ — номер объявления. */
 export const BOOSTS = 'boosts';

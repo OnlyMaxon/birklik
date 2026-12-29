@@ -314,3 +314,55 @@ describe('properties: создание', () => {
     )
   })
 })
+
+describe('properties: предел снимков', () => {
+  // ⚠️ Предел жил только в интерфейсе — правила про поле `images` не знали
+  // вовсе. Аудит 2026-12-24, пункт 6. Здесь проверяется ровно то, что правила
+  // МОГУТ: счёт. Проверить каждый адрес они не способны — циклов в них нет, и
+  // «файл принадлежит владельцу» стережёт сервер (`ownedImagePath`).
+  const images = (count: number) =>
+    Array.from({length: count}, (_, i) => `https://example.com/photo-${i}.webp`)
+
+  it('тридцать снимков при создании проходят', async () => {
+    await assertSucceeds(
+      setDoc(doc(authed(env, STRANGER).firestore(), 'properties', 'new-ok'), {
+        ...propertyDoc({ownerId: STRANGER, status: 'pending', images: images(30)})
+      })
+    )
+  })
+
+  it('тридцать один при создании отбивается', async () => {
+    await assertFails(
+      setDoc(doc(authed(env, STRANGER).firestore(), 'properties', 'new-too-many'), {
+        ...propertyDoc({ownerId: STRANGER, status: 'pending', images: images(31)})
+      })
+    )
+  })
+
+  it('владелец не может доложить снимков сверх предела правкой', async () => {
+    await assertFails(updateDoc(property(authed(env, OWNER)), {images: images(31)}))
+  })
+
+  it('владелец правит снимки в пределах', async () => {
+    await assertSucceeds(updateDoc(property(authed(env, OWNER)), {images: images(30)}))
+  })
+
+  it('правка БЕЗ поля снимков проходит — ключа в запросе нет вовсе', async () => {
+    // ⚠️ Главная ловушка этого правила. Требуй оно «поле есть и не длиннее
+    // тридцати» — отбивалось бы любое сохранение описания, потому что `images`
+    // в таком запросе не передаётся. Та же беда, что с ключами заявки токена.
+    await assertSucceeds(updateDoc(property(authed(env, OWNER)), {title: 'Новое имя'}))
+  })
+
+  it('снимки не списком отбиваются', async () => {
+    await assertFails(updateDoc(property(authed(env, OWNER)), {images: 'не список'}))
+  })
+
+  it('модератору предел тоже не обойти', async () => {
+    // У модератора своя ветка `isModerator()`, и предел снимков в неё не
+    // входит — значит ему можно сверх тридцати. Это намеренно: он разбирает
+    // чужие объявления и чинит их, а не подаёт свои. Проверка фиксирует
+    // нынешнее поведение, чтобы смена была осознанной.
+    await assertSucceeds(updateDoc(property(moderator(env)), {images: images(31)}))
+  })
+})

@@ -60,11 +60,97 @@ export async function getProperty(propertyId: string): Promise<Property | null> 
     ['property', propertyId],
     {revalidate: 30, tags: [`property:${propertyId}`, 'properties']}
   )()
-  return property ? normalizePropertyImageUrls(property) : null
+  return property ? withoutOwnerEmail(normalizePropertyImageUrls(property)) : null
 }
 
-export async function getPropertyBookingsForAvailability(propertyId: string): Promise<Booking[]> {
-  return queryDocs<Omit<Booking, 'id'>>('bookings', {where: [['propertyId', '==', propertyId]]})
+/**
+ * Почта владельца — наружу не уходит.
+ *
+ * ⚠️ `properties` читаются ВСЕМИ, и это правильно: витрина. Но в документе
+ * лежит `owner.email`, а `PropertyDetails` — клиентский компонент: всё, что ему
+ * передано, уезжает в поток RSC и видно в исходнике страницы любому без входа.
+ * На 24.12.2026 почта стояла у 81 объявления из 81, то есть у всех
+ * арендодателей до единого, и выгружалась одним запросом.
+ *
+ * Показывается она при этом НИГДЕ: ни на сайте, ни в приложении на странице
+ * объявления есть только имя и телефон (`property-details.tsx`,
+ * `Birklik-mobile/src/app/property/[id].tsx`). Нужна она одному экрану —
+ * модераторскому, и он теперь берёт её из `users/{uid}`, куда имеет право.
+ * Пункт 21 аудита 2026-12-24.
+ *
+ * ⚠️ Снимается ЗДЕСЬ, на чтении, а не только в редакторах. Писать перестали, но
+ * в базе лежит 81 документ с почтой, и до разового прохода по ним (скрипт
+ * `scripts/strip-owner-email.cjs`) утечку закрывает только это место. Убрать
+ * снятие после прохода — значит открыть её заново.
+ *
+ * ⚠️ Имя и телефон остаются намеренно: по ним с арендодателем и связываются,
+ * ровно для этого они в публичном документе и лежат — так же написано и в
+ * правилах `users/{userId}`.
+ */
+function withoutOwnerEmail<T extends {owner?: Property['owner']}>(property: T): T {
+  if (!property.owner || !('email' in property.owner)) return property
+  const {email: _email, ...owner} = property.owner
+  return {...property, owner: owner as Property['owner']}
+}
+
+/**
+ * Занятые даты объявления — ровно то, что нужно календарю, и ничего сверх.
+ *
+ * ⚠️⚠️ **Почему это НЕ `Booking`.** Страница объявления публичная, а
+ * `PropertyDetails` — клиентский компонент. Всё, что ему передано, уезжает в
+ * поток RSC и в разметку страницы, то есть видно любому без входа, прямо в
+ * исходнике. Раньше сюда отдавались брони ЦЕЛИКОМ: `userName`, `userEmail`,
+ * `userPhone`, `userId`, `totalPrice`, причина отказа — по комплекту на каждую.
+ * На 24.12.2026 это были контакты 10 гостей из 10, то есть всех, кто когда-либо
+ * бронировал.
+ *
+ * Календарю из брони нужны четыре поля, и это проверено по его коду:
+ * `status`, `checkInDate`, `checkOutDate` (закрашивание даты) и `createdAt`
+ * (выбрать самую свежую для подписи «последнее бронирование»).
+ *
+ * Ровно та же ошибка уже чинилась для контактов ВЛАДЕЛЬЦА в списках — см.
+ * `toListItem` в `src/lib/property-list.ts`. Вывод применили к владельцам и не
+ * применили к гостям.
+ *
+ * ⚠️ Сами ДАТЫ остаются открытыми намеренно, это решение владельца: человек
+ * должен видеть занятость до того, как заведёт учётную запись. Закрываются
+ * только контакты, а не факт занятости.
+ */
+export interface OccupiedRange {
+  status: Booking['status']
+  checkInDate: string
+  checkOutDate: string
+  createdAt: string
+}
+
+/** Статусы, которые занимают даты. Та же пара, что в `booking-calendar.tsx`. */
+const BLOCKING_STATUSES: ReadonlyArray<Booking['status']> = ['approved', 'pending']
+
+export async function getPropertyBookingsForAvailability(
+  propertyId: string
+): Promise<OccupiedRange[]> {
+  // `select` просит у Firestore только нужные поля — лишнее не поедет даже до
+  // воркера. Идентификатор приходит всегда, перечислять его не нужно.
+  const bookings = await queryDocs<{
+    status?: Booking['status']
+    checkInDate?: string
+    checkOutDate?: string
+    createdAt?: string
+  }>('bookings', {
+    where: [['propertyId', '==', propertyId]],
+    select: ['status', 'checkInDate', 'checkOutDate', 'createdAt']
+  })
+
+  return bookings
+    // Отменённые и отклонённые дат не занимают — их календарь всё равно
+    // отбрасывает. Отсеиваем здесь, чтобы в браузер не ехало лишнее.
+    .filter(booking => BLOCKING_STATUSES.includes(booking.status as Booking['status']))
+    .map(booking => ({
+      status: booking.status as Booking['status'],
+      checkInDate: booking.checkInDate ?? '',
+      checkOutDate: booking.checkOutDate ?? '',
+      createdAt: booking.createdAt ?? ''
+    }))
 }
 
 export async function getSimilarProperties(property: Property): Promise<Property[]> {

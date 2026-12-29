@@ -91,3 +91,66 @@ export async function reportSubmit(report: SiteReport): Promise<void> {
     // поверх первой только подменила бы ему настоящую причину.
   }
 }
+
+// --- Чтение донесений для модератора ----------------------------------------
+
+/**
+ * Донесение, как оно лежит в базе.
+ *
+ * ⚠️ Личного здесь нет по устройству самой функции `reportClientError`: ни
+ * почты, ни телефона, ни текста объявления — только шаг, код и версия. Человека
+ * опознаёт `uid`, а имя и телефон модератор видит уже из `users/{uid}`, читать
+ * который правила ему разрешают.
+ */
+export interface ClientErrorReport {
+  /** Он же имя документа — тот самый `ELAN-7F3K`, который называют по телефону. */
+  code: string
+  outcome: 'success' | 'error'
+  /** Откуда подавали: сайт или приложение. */
+  source?: string
+  step?: string
+  uid?: string | null
+  propertyId?: string
+  photosTotal?: number
+  photosDone?: number
+  durationMs?: number
+  retries?: number
+  retryCode?: string
+  errorName?: string
+  errorCode?: string
+  /** Английский текст нашего же кода — по нему и нашли беду с HEIC. */
+  errorMessage?: string
+  appVersion?: string
+  platform?: string
+  osVersion?: string
+  device?: string
+  online?: boolean | null
+  createdAt?: string
+}
+
+/**
+ * Донесения о подаче объявления — для раздела модераторки.
+ *
+ * ⚠️ Сортировка **в памяти**, а не `orderBy('createdAt')`. Это не придирка:
+ * Firestore при сортировке молча выбрасывает документы без поля сортировки, и
+ * на этом в проекте уже горели дважды — в `getAllBookings` и в обоих
+ * `getUserBookings`. Донесение без даты — это донесение от сломанной сборки,
+ * то есть ровно то, что нужнее всего увидеть.
+ *
+ * ⚠️ Читать эту коллекцию правила разрешают ТОЛЬКО модератору. Отказ сюда
+ * придёт исключением — вызывающий обязан его показать, а не проглотить: пустой
+ * список и «читать не дали» для глаза неразличимы.
+ */
+export const getClientErrorReports = async (): Promise<ClientErrorReport[]> => {
+  const {collection, getDocs} = await import('firebase/firestore')
+  const {db} = await import('@/lib/firebase/client')
+
+  const snapshot = await getDocs(collection(db, 'clientErrors'))
+  return snapshot.docs
+    .map(document => {
+      const data = document.data() as Omit<ClientErrorReport, 'code'> & {code?: string}
+      // Имя документа главнее поля: именно его человек называет по телефону.
+      return {...data, code: document.id || data.code || '—'} as ClientErrorReport
+    })
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+}

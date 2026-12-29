@@ -3,6 +3,7 @@
 import {useLanguage} from '@/components/providers'
 import * as logger from '@/services/logger'
 import type {LocalizedText} from '@birklik/core/types'
+import {pickLocalized} from '@birklik/core/utils/localized'
 
 interface ShareButtonProps {
   propertyId: string
@@ -14,7 +15,7 @@ export function ShareButton({propertyId, title}: ShareButtonProps) {
 
   const handleShare = async () => {
     const propertyUrl = `${window.location.origin}/property/${propertyId}`
-    const localizedTitle = title[language] || title.az || title.en || ''
+    const localizedTitle = pickLocalized(title, language)
 
     if (navigator.share) {
       try {

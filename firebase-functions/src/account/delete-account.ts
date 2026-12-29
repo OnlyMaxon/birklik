@@ -1,5 +1,10 @@
 import * as functions from 'firebase-functions/v1';
 import {admin} from '../firebase-admin';
+// ⚠️ Прежде разбор адреса был здесь ДОСЛОВНЫМ ПОРТОМ из ядра — восемьдесят
+// строк копии, потому что подмодуль `core` в сборку функций не тянут. Копия
+// переехала в общий `utils/storage-paths.ts`: таких копий в функциях было
+// четыре, и две из них не проверяли даже префикс.
+import {ownedImagePath} from '../utils/storage-paths';
 
 /**
  * Удаление аккаунта вместе со всеми данными человека.
@@ -90,6 +95,10 @@ export const deleteAccount = functions
         checkInDate?: string;
       };
 
+      // ⚠️ Коллекция упразднена (пункт 23 аудита 2026-12-24), но проход
+      // оставлен: удаление учётной записи обязано унести ВСЕ следы человека, в
+      // том числе те, что записаны до упразднения. На пустой коллекции это один
+      // холостой запрос.
       const requests = await db
         .collection('cancellationRequests')
         .where('bookingId', '==', snapshot.id)
@@ -120,10 +129,23 @@ export const deleteAccount = functions
     for (const property of properties.docs) {
       const images = (property.data()?.images as unknown[]) || [];
       for (const image of images) {
-        const path = storagePathFromImageSource(String(image));
-        if (!path) continue;
+        // ⚠️ Сверяется ХОЗЯИН папки, а не только префикс. Список снимков пишет
+        // сам человек, а удаляем мы под сервис-аккаунтом: вписав в своё
+        // объявление чужие адреса и удалив свою учётку, можно было стереть
+        // чужие фотографии навсегда. Аудит 2026-12-24, пункт 2.
+        //
+        // Чужой путь пропускается молча-в-журнал, а не роняет удаление: в базе
+        // есть объявления, чьи снимки лежат в папке другого человека.
+        const decision = ownedImagePath(String(image), uid);
+        if (decision.kind !== 'ok') {
+          console.warn(
+            `[deleteAccount] снимок ${property.id} не удалён (${decision.kind}):`,
+            decision.kind === 'foreign' ? decision.path : decision.source
+          );
+          continue;
+        }
         try {
-          await bucket.file(path).delete();
+          await bucket.file(decision.path).delete();
           removed.files += 1;
         } catch {
           // Файла уже нет — шаг считается выполненным.
@@ -266,98 +288,3 @@ export const deleteAccount = functions
     return {ok: true, removed};
   });
 
-/**
- * Адрес снимка → путь внутри хранилища.
- *
- * ⚠️ Дословный порт `storagePathFromImageSource` из `@birklik/core/utils/images`.
- * Скопировано намеренно: функции собираются отдельным пакетом и подмодуль `core`
- * в свою сборку не тянут — импорт оттуда не соберётся, а тянуть его туда значит
- * раздуть архив деплоя. **Поменяется формат адресов — править обе стороны.**
- *
- * В боевой базе адреса четырёх видов, они копились годами: относительный путь
- * сайта через прокси `/api/images/...`, ПОЛНЫЙ адрес того же прокси
- * `https://birklik.az/api/images/...` (его кладёт приложение, сохраняя правку),
- * прямая ссылка на `firebasestorage` с токеном (свежая загрузка) и древний
- * `gs://`. Старая `storage.googleapis.com` встречается у самых первых записей.
- *
- * Проверка префикса обязательна и здесь: путь приходит из документа, а удаляем
- * мы под сервис-аккаунтом, которому в хранилище можно всё. Без неё запись с
- * подделанным адресом снесла бы любой файл бакета.
- */
-const ALLOWED_STORAGE_PREFIXES = ['properties/', 'avatars/'] as const;
-
-function isAllowedStoragePath(path: string): boolean {
-  const segments = path.split('/');
-  return (
-    ALLOWED_STORAGE_PREFIXES.some(prefix => path.startsWith(prefix)) &&
-    segments.every(
-      segment =>
-        segment !== '' && segment !== '.' && segment !== '..' && !segment.includes('\0')
-    )
-  );
-}
-
-function decodePath(path: string): string | null {
-  try {
-    return path
-      .split('/')
-      .map(segment => decodeURIComponent(segment))
-      .join('/');
-  } catch {
-    return null;
-  }
-}
-
-const IMAGE_API_PREFIX = '/api/images/';
-
-/** Разбор адреса прокси — одинаково для относительного и полного. */
-function pathFromImageApi(pathname: string): string | null {
-  const encoded = pathname.slice(IMAGE_API_PREFIX.length).split(/[?#]/, 1)[0];
-  const path = decodePath(encoded);
-  return path && isAllowedStoragePath(path) ? path : null;
-}
-
-function storagePathFromImageSource(source: string): string | null {
-  if (!source) return null;
-
-  if (source.startsWith(IMAGE_API_PREFIX)) return pathFromImageApi(source);
-
-  if (source.startsWith('gs://')) {
-    const firstSlash = source.indexOf('/', 'gs://'.length);
-    const path = firstSlash === -1 ? '' : source.slice(firstSlash + 1);
-    return isAllowedStoragePath(path) ? path : null;
-  }
-
-  try {
-    const url = new URL(source);
-
-    // ⚠️ ПОЛНЫЙ адрес прокси. Под префикс он не подпадает, хост не гугловый, а
-    // `new URL` на нём отрабатывает успешно — значит и `catch` ниже не спасёт.
-    // Без этой ветки снимки объявлений, правленных с телефона, оставались в
-    // хранилище после удаления аккаунта — и открытыми на чтение по ссылке.
-    // Хост намеренно не сверяется: за прокси наше же хранилище, отдать он может
-    // только `properties/` и `avatars/`, это проверяет isAllowedStoragePath.
-    if (url.pathname.startsWith(IMAGE_API_PREFIX)) {
-      return pathFromImageApi(url.pathname + url.search);
-    }
-
-    if (url.hostname === 'firebasestorage.googleapis.com') {
-      const marker = '/o/';
-      const at = url.pathname.indexOf(marker);
-      if (at === -1) return null;
-      const path = decodeURIComponent(url.pathname.slice(at + marker.length));
-      return isAllowedStoragePath(path) ? path : null;
-    }
-
-    if (url.hostname === 'storage.googleapis.com') {
-      const parts = url.pathname.split('/').filter(Boolean);
-      const path = decodePath(parts.slice(1).join('/'));
-      return path && isAllowedStoragePath(path) ? path : null;
-    }
-  } catch {
-    // Не адрес, а готовый путь внутри хранилища — такие в базе тоже есть.
-    return isAllowedStoragePath(source) ? source : null;
-  }
-
-  return null;
-}

@@ -9,6 +9,8 @@ import {deleteProperty, updateProperty} from '@/services'
 import {isTierActive, isTierExpired, tierExpiresAt} from '@birklik/core/utils/premium-helper'
 import type {Language, Property} from '@birklik/core/types'
 import type {PaymentNotification} from './dashboard-types'
+import {NO_IMAGE_PLACEHOLDER} from '@/lib/images'
+import {pickLocalized} from '@birklik/core/utils/localized'
 
 interface ListingsTabProps {
   listings: Property[]
@@ -43,7 +45,12 @@ export function ListingsTab({listings, isLoading, paymentNotification, onAdd, on
   const [isSavingAvailability, setIsSavingAvailability] = useState(false)
   const isEnglish = language === 'en'
   const isRussian = language === 'ru'
-  const getLocalizedText = (text: Partial<Record<Language, string>>) => text[language] || text.az || text.en || ''
+  // ⚠️ Правило «каким языком показать» — из ядра. Оно было написано здесь и ещё
+  // в одиннадцати местах, причём в приложении копии расходились между собой:
+  // объявление с пустым `az` и заполненным `en` на сайте показывало английский,
+  // а в приложении — пустую строку. Пункт 34 аудита 2026-12-24.
+  const getLocalizedText = (text: Partial<Record<Language, string>>) =>
+    pickLocalized(text, language)
 
   const closeBusyModal = () => {
     setBusyListingId(null)
@@ -141,7 +148,7 @@ export function ListingsTab({listings, isLoading, paymentNotification, onAdd, on
 
               return (
                 <div key={property.id} className="listing-item card">
-                  <img src={property.images?.[0] || 'https://via.placeholder.com/400x300?text=No+Image'} alt={getLocalizedText(property.title)} className="listing-image" />
+                  <img src={property.images?.[0] || NO_IMAGE_PLACEHOLDER} alt={getLocalizedText(property.title)} className="listing-image" />
                   <div className="listing-info">
                     <div className="listing-title-row">
                       <Link to={`/property/${property.id}`} className="listing-title">{getLocalizedText(property.title)}</Link>

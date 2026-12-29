@@ -1,22 +1,15 @@
 'use server'
 
 import {revalidateTag} from 'next/cache'
-import {
-  getDoc,
-  updateDoc,
-  runTransaction,
-  generateDocumentId,
-  arrayUnion,
-  arrayRemove
-} from '@/lib/firebase/firestore-rest'
+import {getDoc, updateDoc, arrayUnion, arrayRemove} from '@/lib/firebase/firestore-rest'
 import {getSession, type Session} from '@/lib/auth/session'
 import type {Booking, Comment, Property, ReportReason} from '@birklik/core/types'
-import {propertyIdSchema, bookingSchema, replySchema} from './validators'
-import {getProperty, getUserProfile} from './queries'
+import {propertyIdSchema, replySchema} from './validators'
+import {getUserProfile} from './queries'
 import {createNotification} from './lib/create-notification'
-import {addComment, addRating, reportComment} from './lib/interactions'
+import {addComment, addRating, blockedRefusal, commentCapacityRefusal, reportComment} from './lib/interactions'
+import {createBooking} from './lib/booking'
 
-class BookingConflictError extends Error {}
 
 export type ActionResult<T extends object = object> = ({success: true} & T) | {success: false; error: string}
 
@@ -58,77 +51,20 @@ export async function createBookingAction(propertyId: string, checkInDate: strin
   const refusal = refusalIfUnverified(session)
   if (refusal) return refusal
 
-  const parsed = bookingSchema.safeParse({propertyId, checkInDate, checkOutDate})
-  if (!parsed.success) return {success: false, error: 'invalid-input'}
-
-  const [property, profile] = await Promise.all([getProperty(parsed.data.propertyId), getUserProfile(session.uid)])
-  if (!property) return {success: false, error: 'property-not-found'}
-
-  const nights = Math.ceil(
-    (new Date(parsed.data.checkOutDate).getTime() - new Date(parsed.data.checkInDate).getTime()) / (24 * 60 * 60 * 1000)
+  // Вся работа — в общей `createBooking`: ровно то же делает обработчик
+  // `/api/property/book`, которым бронирует приложение. Здесь остаётся только
+  // вошедший из сессионной куки, как у отзывов и оценок.
+  //
+  // ⚠️ Проверки срока, прошедших дат, статуса объявления, пересчёт цены и
+  // пересечение дат внутри транзакции живут ТАМ, а не здесь. Пока они жили в
+  // этом экшене, приложение шло мимо них — и это были пункты 10, 11 и 12
+  // аудита 2026-12-24 разом.
+  return createBooking(
+    {uid: session.uid, email: session.email},
+    propertyId,
+    checkInDate,
+    checkOutDate
   )
-  if (nights <= 0) return {success: false, error: 'invalid-dates'}
-
-  const totalPrice = nights * property.price.daily
-  const userName = profile?.name || 'User'
-
-  try {
-    const booking = await runTransaction(async transaction => {
-      const conflicting = await transaction.query<Booking>('bookings', {
-        where: [
-          ['propertyId', '==', parsed.data.propertyId],
-          ['status', 'in', ['approved', 'pending']]
-        ]
-      })
-
-      const proposedCheckIn = new Date(parsed.data.checkInDate).getTime()
-      const proposedCheckOut = new Date(parsed.data.checkOutDate).getTime()
-
-      for (const existing of conflicting) {
-        const existingCheckIn = new Date(existing.checkInDate).getTime()
-        const existingCheckOut = new Date(existing.checkOutDate).getTime()
-        if (proposedCheckIn < existingCheckOut && proposedCheckOut > existingCheckIn) {
-          throw new BookingConflictError()
-        }
-      }
-
-      const bookingId = generateDocumentId()
-      const bookingData = {
-        propertyId: parsed.data.propertyId,
-        userId: session.uid,
-        ownerId: property.ownerId || '',
-        userName,
-        userEmail: session.email || '',
-        userPhone: profile?.phone || '',
-        checkInDate: parsed.data.checkInDate,
-        checkOutDate: parsed.data.checkOutDate,
-        nights,
-        totalPrice,
-        status: 'pending' as const,
-        createdAt: new Date().toISOString()
-      }
-      transaction.set('bookings', bookingId, bookingData)
-      return {id: bookingId, ...bookingData}
-    })
-
-    // Уведомление владельцу отсюда БОЛЬШЕ НЕ ШЛЁТСЯ — его рассылает триггер
-    // `onBookingCreated` в функциях, по самому документу брони.
-    //
-    // ⚠️ Причина переезда не в красоте. Бронь из ПРИЛОЖЕНИЯ не доходила до
-    // владельца вовсе: `createBooking` там просто клал документ, а эта отправка
-    // живёт только на сайте. Плюс с 2026-11-12 о брони узнают и модераторы, а
-    // список модераторов обычному гостю закрыт правилами — с клиента его не
-    // получить в принципе.
-    //
-    // ⚠️ Вернуть отправку сюда «на всякий случай» НЕЛЬЗЯ: триггер шлёт то же
-    // самое, и владелец получал бы по два уведомления на каждую бронь с сайта.
-
-    revalidateTag(`property:${property.id}`, 'max')
-    return {success: true, booking}
-  } catch (error) {
-    if (error instanceof BookingConflictError) return {success: false, error: 'booking-conflict'}
-    return {success: false, error: 'unknown'}
-  }
 }
 
 export async function toggleFavoriteAction(propertyId: string): Promise<ActionResult<{isFavorited: boolean}>> {
@@ -218,6 +154,14 @@ export async function addReplyAction(propertyId: string, parentCommentId: string
   const parsed = replySchema.safeParse({propertyId, parentCommentId, text})
   if (!parsed.success) return {success: false, error: 'invalid-input'}
 
+  // ⚠️ Запрет заблокированному стоит и здесь. Его тут НЕ БЫЛО: проверка живёт в
+  // `interactions.ts`, а этот путь идёт мимо него — ответ на отзыв устроен
+  // отдельно, потому что лежит вложенным в чужой отзыв. Выходило, что
+  // заблокированный не мог написать отзыв, но мог ответить на чужой. Найдено
+  // при починке пункта 5 аудита, 27.12.2026.
+  const blocked = await blockedRefusal(session.uid)
+  if (blocked) return blocked
+
   const [property, profile] = await Promise.all([
     getDoc<Property>('properties', parsed.data.propertyId),
     getUserProfile(session.uid)
@@ -228,6 +172,10 @@ export async function addReplyAction(propertyId: string, parentCommentId: string
   if (!comments.some(c => c.id === parsed.data.parentCommentId)) {
     return {success: false, error: 'comment-not-found'}
   }
+
+  // Ответы растят тот же массив, что и отзывы, — предел документа общий.
+  const noRoom = commentCapacityRefusal(comments, session.uid)
+  if (noRoom) return noRoom
 
   const newReply: Comment = {
     id: `${Date.now()}_${session.uid}`,

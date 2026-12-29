@@ -54,13 +54,6 @@ export const isPropertyFavorited = (
   return propertyFavorites?.includes(userId) ?? false
 }
 
-/**
- * Get the count of users who favorited a property
- * @param {string[] | undefined} favorites - Array of user IDs that favorited the property
- * @returns {number} Number of favorites (0 if undefined)
- * @example
- * const count = getFavoriteCount(['user_123', 'user_456']) // 2
- */
-export const getFavoriteCount = (favorites: string[] | undefined): number => {
-  return favorites?.length ?? 0
-}
+// getFavoriteCount удалена 29.12.2026 (пункт 40 аудита). Её не звал никто ни на
+// сайте, ни в приложении — упоминалась она только в собственном примере из
+// комментария. Длину массива `favorites` считают по месту там, где она нужна.

@@ -3,7 +3,7 @@ import { useNavigate } from '@/lib/navigation'
 import { useLanguage } from '@/components/providers'
 import { useAuth } from '@/components/providers'
 import type {Notification, NotificationType} from '@birklik/core/types'
-import {getUserNotifications, deleteNotification, markNotificationAsRead} from '@/services/notifications-service'
+import {getUserNotifications, deleteNotification, markNotificationAsRead, markAllNotificationsAsRead} from '@/services/notifications-service'
 import {ListingRowsSkeleton} from '@/components'
 import * as logger from '@/services/logger'
 
@@ -90,6 +90,14 @@ const getIconMeta = (type: NotificationType): { color: string; svg: React.ReactN
         color: 'blue',
         svg: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg>
       }
+    // Объявление пришло на проверку — то же дело, что «Люди» у регистрации:
+    // модераторская весть, а не весть владельцу. Цвет синий, как у брони: оба
+    // означают «пришло новое, разбери».
+    case 'listingPending':
+      return {
+        color: 'blue',
+        svg: <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 15h6"/></svg>
+      }
     case 'invoiceSent':
       return {
         color: 'amber',
@@ -157,6 +165,11 @@ const getActionLabel = (type: string, language: string): string | null => {
       return language === 'en' ? 'View reports' : language === 'ru' ? 'Посмотреть жалобы' : 'Şikayətlərə bax'
     case 'newUser':
       return language === 'en' ? 'View people' : language === 'ru' ? 'Посмотреть людей' : 'İstifadəçilərə bax'
+    // ⚠️ Без этой ветки кнопка не появилась бы вовсе: `default` отдаёт `null`, и
+    // уведомление открывалось бы окошком без единого действия. Так же молча
+    // ведёт себя любой вид, забытый в этом разборе.
+    case 'listingPending':
+      return language === 'en' ? 'View queue' : language === 'ru' ? 'Открыть очередь' : 'Növbəyə bax'
     default:
       return null
   }
@@ -200,9 +213,14 @@ export const NotificationsTab = React.memo(() => {
   const handleMarkAllAsRead = async () => {
     if (!user?.id) return
     const unread = notifications.filter(n => !n.read)
-    const results = await Promise.all(unread.map(n => markNotificationAsRead(user.id, n.id)))
-    const failed = new Set(unread.filter((_, index) => !results[index]).map(n => n.id))
-    setNotifications(prev => prev.map(n => (n.read || failed.has(n.id) ? n : {...n, read: true})))
+    if (unread.length === 0) return
+
+    // Одной отправкой вместо запроса на каждое уведомление — пункт 29 аудита
+    // 2026-12-24. Пачка применяется целиком, поэтому и на экране либо всё
+    // прочитано, либо ничего: промежуточного состояния больше не бывает.
+    const ok = await markAllNotificationsAsRead(user.id, unread.map(n => n.id))
+    if (!ok) return
+    setNotifications(prev => prev.map(n => (n.read ? n : {...n, read: true})))
   }
 
   const handleDelete = async (notificationId: string) => {
@@ -262,6 +280,13 @@ export const NotificationsTab = React.memo(() => {
       // приходит ТОЛЬКО модераторам, посторонних этот переход не касается.
       case 'newUser':
         navigate('/dashboard/review?tab=people')
+        break
+      // Объявление на проверку — в очередь модерации. ⚠️ Идентификатор лежит в
+      // `listingId`, а НЕ в `propertyId`: см. шапку `listing-pending.ts` в
+      // функциях. Переход не на само объявление намеренно — разбирают его в
+      // очереди, и только там есть «одобрить» и «отклонить».
+      case 'listingPending':
+        navigate('/dashboard/review?tab=posts')
         break
       default:
         break

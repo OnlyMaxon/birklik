@@ -8,7 +8,6 @@
 //        isModerator(token)
 
 import { IdTokenResult } from 'firebase/auth'
-import * as logger from '@/services/logger'
 
 /**
  * Check if user is a moderator via Firebase custom claims
@@ -20,8 +19,7 @@ export const isModerator = (token?: IdTokenResult | null): boolean => {
 	return token?.claims?.moderator === true
 }
 
-// DEPRECATED: Use isModerator(token) instead
-export const isModeratorEmail = (_email?: string | null): boolean => {
-	logger.warn('isModeratorEmail is deprecated. Use isModerator(token) instead.')
-	return false
-}
+// isModeratorEmail удалена 29.12.2026 (пункт 41 аудита). Она уже ничего не
+// делала: возвращала `false` и писала предупреждение в журнал. Право модератора
+// живёт в заявке токена — `isModerator` выше, — а опознание по почте было
+// прежним способом и ушло вместе с ним.

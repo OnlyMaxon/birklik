@@ -6,10 +6,7 @@ import { collection, query, where, getDocs } from 'firebase/firestore'
 import { db } from '@/lib/firebase/client'
 import { getUserBookings, cancelBooking, acceptBooking, rejectBooking, editBooking, deleteBooking, resolveCancellationRequest, BookingConflictError } from '@/services'
 import {
-  createBookingApprovedNotification,
-  createBookingRejectedNotification,
-  createCancellationApprovedNotification,
-  createCancellationRejectedNotification
+  sendNotification
 } from '@/services/notifications-service'
 import {InlineSpinner, ListingRowsSkeleton} from '@/components'
 import * as logger from '@/services/logger'
@@ -314,12 +311,16 @@ export const BookingsTab: React.FC = () => {
 
     try {
       setActionInProgress({ type: 'cancel', bookingId })
-      const result = await cancelBooking(bookingId)
+      const result = await cancelBooking(bookingId, language)
       if (result.success) {
         // Ожидающая бронь отменяется сразу, подтверждённая уходит на согласование
         // к владельцу. Раньше в обоих случаях рисовалось «Запрос отправлен», хотя
         // ожидающая уже была отменена.
-        const nextStatus = result.requestId ? 'cancellation_requested' : 'cancelled'
+        // Состояние теперь приходит прямо из `cancelBooking`, а не угадывается по
+        // побочному следу: раньше здесь смотрели, завёлся ли документ запроса
+        // отмены в отдельной коллекции. Коллекции больше нет — пункт 23 аудита
+        // 2026-12-24.
+        const nextStatus = result.status ?? 'cancelled'
         setMyBookings(prev => prev.map(b =>
           b.id === bookingId ? { ...b, status: nextStatus } : b
         ))
@@ -340,18 +341,10 @@ export const BookingsTab: React.FC = () => {
       setActionInProgress({ type: 'accept', bookingId: booking.id })
       const updated = await acceptBooking(booking.id)
       if (updated) {
-        await createBookingApprovedNotification(booking.userId, {
-          type: 'bookingApproved',
-          title: language === 'en' ? '✅ Your booking is approved!' : language === 'ru' ? '✅ Ваше бронирование принято!' : '✅ Müraciətiniz qəbul edildi!',
-          message: language === 'en' ? 'Your booking has been approved by the property owner' : language === 'ru' ? 'Ваше бронирование одобрено владельцем' : 'Sizin bölmə sahibi tərəfindən qəbul edildi',
-          read: false,
-          bookingId: booking.id,
-          propertyId: booking.propertyId,
-          propertyTitle: booking.propertyTitle || '',
-          checkInDate: booking.checkInDate,
-          checkOutDate: booking.checkOutDate,
-          ownerName: user?.name || ''
-        })
+        // Текст, заголовок и подробности брони собирает сервер — отсюда уезжает
+        // только вид и язык. Почему: пункт 22 аудита 2026-12-24, шапка
+        // `sendNotification`.
+        await sendNotification({kind: 'bookingApproved', language, bookingId: booking.id})
         setIncomingRequests(prev => prev.map(b =>
           b.id === booking.id ? { ...b, status: 'approved' } : b
         ))
@@ -379,17 +372,10 @@ export const BookingsTab: React.FC = () => {
       setActionInProgress({ type: 'reject', bookingId: booking.id })
       const updated = await rejectBooking(booking.id, reason)
       if (updated) {
-        await createBookingRejectedNotification(booking.userId, {
-          type: 'bookingRejected',
-          title: language === 'en' ? '❌ Your booking was rejected' : language === 'ru' ? '❌ Ваше бронирование отклонено' : '❌ Sizin bölmə rədd edildi',
-          message: language === 'en' ? 'The property owner declined your booking request' : language === 'ru' ? 'Владелец отклонил ваш запрос на бронирование' : 'Əmlak sahibi sizin bölmə sorğunuzu rədd etdi',
-          read: false,
+        await sendNotification({
+          kind: 'bookingRejected',
+          language,
           bookingId: booking.id,
-          propertyId: booking.propertyId,
-          propertyTitle: booking.propertyTitle || '',
-          checkInDate: booking.checkInDate,
-          checkOutDate: booking.checkOutDate,
-          ownerName: user?.name || '',
           rejectionReason: reason
         })
         setIncomingRequests(prev => prev.filter(b => b.id !== booking.id))
@@ -446,38 +432,11 @@ export const BookingsTab: React.FC = () => {
         return
       }
 
-      const shared = {
-        read: false as const,
-        bookingId: booking.id,
-        propertyId: booking.propertyId,
-        propertyTitle: booking.propertyTitle || '',
-        checkInDate: booking.checkInDate,
-        checkOutDate: booking.checkOutDate
-      }
-
       if (approve) {
-        await createCancellationApprovedNotification(booking.userId, {
-          ...shared,
-          type: 'cancellationApproved',
-          title: language === 'en' ? 'Booking cancelled' : language === 'ru' ? 'Бронирование отменено' : 'Rezervasiya ləğv edildi',
-          message: language === 'en'
-            ? 'The owner approved your cancellation request'
-            : language === 'ru'
-              ? 'Владелец подтвердил вашу отмену'
-              : 'Sahib ləğv sorğunuzu təsdiqlədi'
-        })
+        await sendNotification({kind: 'cancellationApproved', language, bookingId: booking.id})
         setIncomingRequests(prev => prev.filter(b => b.id !== booking.id))
       } else {
-        await createCancellationRejectedNotification(booking.userId, {
-          ...shared,
-          type: 'cancellationRejected',
-          title: language === 'en' ? 'Cancellation declined' : language === 'ru' ? 'Отмена отклонена' : 'Ləğv rədd edildi',
-          message: language === 'en'
-            ? 'The owner kept your booking active'
-            : language === 'ru'
-              ? 'Владелец оставил бронирование в силе'
-              : 'Sahib rezervasiyanı qüvvədə saxladı'
-        })
+        await sendNotification({kind: 'cancellationRejected', language, bookingId: booking.id})
         setIncomingRequests(prev => prev.map(b => (b.id === booking.id ? { ...b, status: 'approved' } : b)))
       }
 
@@ -512,11 +471,12 @@ export const BookingsTab: React.FC = () => {
       } as Partial<Booking>)
 
       if (updated) {
-        setIncomingRequests(prev => prev.map(b =>
-          b.id === editingBookingId
-            ? { ...b, checkInDate: editingDates.checkIn, checkOutDate: editingDates.checkOut }
-            : b
-        ))
+        // ⚠️ В список кладётся то, что вернул сервер, целиком. Раньше здесь
+        // переписывались только даты — а `editBooking` пересчитывает ещё срок и
+        // сумму, и они на экране оставались прежними до перезагрузки: бронь,
+        // растянутую с трёх ночей до семи, владелец видел трёхдневной и за
+        // прежние деньги. Та же вкладка модератора так и делала.
+        setIncomingRequests(prev => prev.map(b => (b.id === updated.id ? updated : b)))
         setEditingBookingId(null)
         setEditingDates(null)
         setError('')

@@ -22,6 +22,7 @@ import { setUserBlocked } from './moderation/block-user';
 import { notifyBookingCreated } from './notifications/booking-created';
 import { claimPushTokens } from './notifications/claim-push-token';
 import { notifyUserRegistered } from './notifications/user-registered';
+import { notifyListingPending } from './notifications/listing-pending';
 import { recordPaymentRevenue, recordRefundRevenue } from './revenue/record-revenue';
 import { reportClientError } from './diagnostics/report-client-error';
 
@@ -119,6 +120,37 @@ export const onBookingCreated = functions
       await notifyBookingCreated(context.params.bookingId, snap.data() ?? {});
     } catch (error) {
       console.error('[Booking] Не удалось разослать уведомления:', context.params.bookingId, error);
+    }
+    return null;
+  });
+
+/**
+ * Объявление пришло на проверку — сказать модераторам.
+ *
+ * ⚠️ `onWrite`, а не `onCreate`, и это не перестраховка. Обычный тариф
+ * рождается сразу `pending`, а платный рождается `draft` и переходит в
+ * `pending` только после ответа банка (`applyPaidTier`). На `onCreate`
+ * молчаливо терялись бы именно ОПЛАЧЕННЫЕ объявления.
+ *
+ * ⚠️ На этом же пути уже висит `auditTierChanges` с `onUpdate`. Два триггера на
+ * одной коллекции — это нормально: Firebase зовёт их независимо, и у них разные
+ * обязанности. Общего состояния у них нет.
+ *
+ * Отказ рассылки НЕ должен ронять подачу: объявление уже записано, триггер идёт
+ * после. Поэтому ошибка только пишется в журнал функций — ровно как у соседей.
+ */
+export const onListingPending = functions
+  .region('europe-west1')
+  .firestore.document('properties/{propertyId}')
+  .onWrite(async (change, context) => {
+    try {
+      await notifyListingPending(
+        context.params.propertyId,
+        change.before.exists ? (change.before.data() ?? null) : null,
+        change.after.exists ? (change.after.data() ?? null) : null
+      );
+    } catch (error) {
+      console.error('[Moderation] Не удалось сказать об объявлении:', context.params.propertyId, error);
     }
     return null;
   });

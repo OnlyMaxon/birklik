@@ -1,6 +1,7 @@
 // functions/src/cleanup/firestore-cleanup.ts
 import {admin} from '../firebase-admin';
 import { validateSafeDelete, CLEANUP_RULES } from '../utils/cleanup-safety';
+import { ownedImagePath } from '../utils/storage-paths';
 
 interface CleanupLog {
   timestamp: Date;
@@ -47,6 +48,35 @@ export async function cleanupExpiredPremium(): Promise<CleanupLog> {
   let count = 0;
 
   try {
+    // ⚠️⚠️ **Сравниваем с ДАТОЙ БЕЗ ВРЕМЕНИ, и это не придирка.**
+    //
+    // Дата окончания пишется коротким видом: `apply-tier.ts` возвращает
+    // `'2026-12-24'`. Сравнение строк: короткая строка — это начало длинной, а
+    // значит сортируется раньше. Выходило
+    // `'2026-12-24' < '2026-12-24T03:00:00.000Z'` — истина, и объявление
+    // снималось с витрины в 03:00 UTC своего ПОСЛЕДНЕГО ОПЛАЧЕННОГО дня, то
+    // есть в 07:00 по Баку. Человек терял день из каждого оплаченного срока —
+    // для покупки на 14 дней это 7% оплаченного.
+    //
+    // Ровно та ловушка, против которой в ядре написан отдельный разборщик
+    // (`core/src/utils/premium-helper.ts`: «date-only даёт полночь UTC — значит
+    // последний оплаченный день считался бы прошедшим с самого утра»). Больше
+    // того, внутри самих функций две копии правила не сходились: `isTierExpired`
+    // в `boost/daily-boosts.ts` дотягивает короткую дату до конца дня и считает
+    // последний день действующим, а этот запрос его уже вычёркивал.
+    //
+    // Проверено для ОБОИХ видов хранения, какие есть в базе:
+    //
+    //   лежит '2026-12-24'                  24-го: '…24' < '…24' → ложь, действует ✓
+    //                                       25-го: '…24' < '…25' → истина, истёк ✓
+    //   лежит '2026-12-24T23:59:59.999Z'    24-го: длиннее с хвостом → ложь ✓
+    //    (его пишет редактор модератора)    25-го: '…24T23…' < '…25' → истина ✓
+    //
+    // Индекс не меняется — сравнение то же, меняется только значение.
+    // Аудит 2026-12-24, пункт 7.
+    const today = new Date().toISOString().slice(0, 10);
+    // Для отметки о скрытии нужен полный момент: `expiredAt` читают как время, а
+    // не как границу сравнения.
     const now = new Date().toISOString();
     const batch = admin.firestore().batch();
 
@@ -54,7 +84,7 @@ export async function cleanupExpiredPremium(): Promise<CleanupLog> {
       .firestore()
       .collection('properties')
       .where('listingTier', '==', 'premium')
-      .where('premiumExpiresAt', '<', now)
+      .where('premiumExpiresAt', '<', today)
       .where('status', '==', 'active')
       .limit(CLEANUP_RULES.maxDeletesPerRun)
       .get();
@@ -72,7 +102,7 @@ export async function cleanupExpiredPremium(): Promise<CleanupLog> {
       .firestore()
       .collection('properties')
       .where('listingTier', '==', 'vip')
-      .where('vipExpiresAt', '<', now)
+      .where('vipExpiresAt', '<', today)
       .where('status', '==', 'active')
       .limit(CLEANUP_RULES.maxDeletesPerRun)
       .get();
@@ -122,18 +152,18 @@ export async function cleanupStalePendingListings(): Promise<CleanupLog> {
     // здесь передавался id, а функция читала документ уже после удаления:
     // выходила по `!doc.exists`, и фотографии зависших объявлений оставались
     // в хранилище навсегда, открытые на чтение по прямой ссылке.
-    const images: string[] = [];
+    const images: PropertyImage[] = [];
     const batch = admin.firestore().batch();
 
     for (const doc of query.docs) {
-      const validation = await validateSafeDelete('properties', doc.data());
+      const validation = await validateSafeDelete(doc.data());
       if (!validation.safe) {
         console.warn(`[SKIP] ${doc.id}: ${validation.reason}`);
         continue;
       }
-      for (const image of (doc.data()?.images as unknown[]) || []) {
-        images.push(String(image));
-      }
+      // Пары «адрес + владелец»: по одному адресу не узнать, чей это файл, а
+      // удалять можно только из папки владельца объявления.
+      images.push(...propertyImages(doc.data()));
       batch.delete(doc.ref);
       deletedIds.push(doc.id);
       count++;
@@ -161,7 +191,20 @@ export async function cleanupRejectedBookings(): Promise<CleanupLog> {
   let count = 0;
 
   try {
-    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    // ⚠️⚠️ **`.toISOString()` обязателен, и без него выборка ВСЕГДА ПУСТА.**
+    //
+    // Брони хранят `createdAt` СТРОКОЙ (`actions.ts`: `new Date().toISOString()`).
+    // А `new Date(...)` уезжает в Firestore меткой времени, и в порядке
+    // сортировки Firestore `Timestamp` идёт РАНЬШЕ любой строки. Значит условие
+    // «строка меньше метки времени» ложно для каждого документа подряд.
+    //
+    // Отказа при этом нет: в журнале каждую неделю бодрое `count: 0`, и
+    // отличить это от «нечего удалять» нельзя ничем. Соседние уборки написаны
+    // верно, выпало ровно в двух местах — и оба про брони. То есть отклонённые
+    // и отменённые брони не удалялись НИКОГДА, а внутри каждой лежат имя, почта
+    // и телефон гостя: срок хранения существовал на бумаге и не исполнялся.
+    // Аудит 2026-12-24, пункт 8.
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
 
     const query = await admin
       .firestore()
@@ -195,7 +238,20 @@ export async function cleanupCancelledBookings(): Promise<CleanupLog> {
   let count = 0;
 
   try {
-    const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+    // ⚠️⚠️ **`.toISOString()` обязателен, и без него выборка ВСЕГДА ПУСТА.**
+    //
+    // Брони хранят `createdAt` СТРОКОЙ (`actions.ts`: `new Date().toISOString()`).
+    // А `new Date(...)` уезжает в Firestore меткой времени, и в порядке
+    // сортировки Firestore `Timestamp` идёт РАНЬШЕ любой строки. Значит условие
+    // «строка меньше метки времени» ложно для каждого документа подряд.
+    //
+    // Отказа при этом нет: в журнале каждую неделю бодрое `count: 0`, и
+    // отличить это от «нечего удалять» нельзя ничем. Соседние уборки написаны
+    // верно, выпало ровно в двух местах — и оба про брони. То есть отклонённые
+    // и отменённые брони не удалялись НИКОГДА, а внутри каждой лежат имя, почта
+    // и телефон гостя: срок хранения существовал на бумаге и не исполнялся.
+    // Аудит 2026-12-24, пункт 8.
+    const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
 
     const query = await admin
       .firestore()
@@ -243,12 +299,10 @@ export async function cleanupTestData(): Promise<CleanupLog> {
     // принимала id и читала документ уже ПОСЛЕ `batch.commit()` — попадала на
     // `!doc.exists` и молча выходила, так что файлы тестовых объявлений не
     // удалялись никогда, а журнал при этом показывал успех.
-    const images: string[] = [];
+    const images: PropertyImage[] = [];
     const batch = admin.firestore().batch();
     for (const doc of query.docs) {
-      for (const image of (doc.data()?.images as unknown[]) || []) {
-        images.push(String(image));
-      }
+      images.push(...propertyImages(doc.data()));
       batch.delete(doc.ref);
       deletedIds.push(doc.id);
       count++;
@@ -266,41 +320,20 @@ export async function cleanupTestData(): Promise<CleanupLog> {
 }
 
 /**
- * Адрес снимка → путь внутри хранилища.
+ * Снимок объявления вместе с тем, кому он принадлежит.
  *
- * Ловит все виды, встречающиеся в боевой базе: относительный `/api/images/...`,
- * ПОЛНЫЙ `https://birklik.az/api/images/...` (его кладёт приложение, сохраняя
- * правку объявления), download-URL с `/o/` и древний `gs://`. Отметка ищется в
- * любом месте строки, поэтому полный адрес разбирается тем же кодом, что
- * относительный.
- *
- * ⚠️ Проверка префикса обязательна: удаляем под сервис-аккаунтом, которому в
- * хранилище можно ВСЁ, а строка приходит из документа. Без неё запись с
- * подделанным адресом снесла бы любой файл бакета.
+ * ⚠️ Пара, а не просто адрес: удалять файл можно только из папки владельца
+ * объявления, а по одному адресу этого не узнать — его пишет сам человек.
  */
-function imageStoragePath(url: string): string | null {
-  const proxy = url.match(/\/o\/([^?]+)/) || url.match(/\/api\/images\/([^?]+)/);
-  const legacy = url.match(/^https?:\/\/storage\.googleapis\.com\/[^\/]+\/([^?]+)/);
-  const gs = url.startsWith('gs://') ? url.slice(url.indexOf('/', 5) + 1) : null;
+interface PropertyImage {
+  url: string;
+  ownerId: string;
+}
 
-  // Последний вариант — строка УЖЕ путь внутри хранилища: такие записи в базе
-  // тоже есть. Пропускать её нельзя, иначе файл останется навсегда; опасности
-  // нет, потому что ниже стоит проверка префикса.
-  const raw = proxy ? proxy[1] : legacy ? legacy[1] : gs !== null ? gs : url;
-  if (!raw) return null;
-
-  let path: string;
-  try {
-    path = decodeURIComponent(raw);
-  } catch {
-    return null;
-  }
-
-  const segments = path.split('/');
-  const allowed =
-    (path.startsWith('properties/') || path.startsWith('avatars/')) &&
-    segments.every(s => s !== '' && s !== '.' && s !== '..' && !s.includes('\0'));
-  return allowed ? path : null;
+/** Снимки объявления парами «адрес + владелец». */
+function propertyImages(data: FirebaseFirestore.DocumentData | undefined): PropertyImage[] {
+  const ownerId = String(data?.ownerId ?? '');
+  return ((data?.images as unknown[]) || []).map((image) => ({url: String(image), ownerId}));
 }
 
 /**
@@ -309,21 +342,31 @@ function imageStoragePath(url: string): string | null {
  * ⚠️ Принимает АДРЕСА, а не id объявления: к моменту вызова документов уже нет,
  * и прочитать поле `images` негде.
  */
-async function deletePropertyImages(images: string[]): Promise<void> {
+async function deletePropertyImages(images: PropertyImage[]): Promise<void> {
   const bucket = admin.storage().bucket();
   const failed: string[] = [];
 
-  for (const url of images) {
-    const filePath = imageStoragePath(url);
-    if (!filePath) {
+  for (const {url, ownerId} of images) {
+    // ⚠️ Хозяин сверяется обязательно: список снимков пишет сам человек, а
+    // удаляем мы под сервис-аккаунтом. Разбор — в шапке `ownedImagePath`.
+    const decision = ownedImagePath(url, ownerId);
+    if (decision.kind === 'unparsed') {
       // Неразобранный адрес — это не «нечего удалять», а незамеченная потеря.
       failed.push(`${url} — адрес не разобрался`);
       continue;
     }
+    if (decision.kind === 'foreign') {
+      // Не беда и не отказ: в базе есть объявления, чьи снимки лежат в папке
+      // другого человека. Такой файл подберёт недельная уборка ничьих снимков.
+      failed.push(
+        `${decision.path} — чужая папка ${decision.folder || '—'} при владельце ${ownerId || '—'}, пропущено`
+      );
+      continue;
+    }
     try {
-      await bucket.file(filePath).delete();
+      await bucket.file(decision.path).delete();
     } catch (error: any) {
-      if (error?.code !== 404) failed.push(`${filePath} — ${error?.message || error}`);
+      if (error?.code !== 404) failed.push(`${decision.path} — ${error?.message || error}`);
     }
   }
 
@@ -423,6 +466,20 @@ export async function cleanupExpiredClientErrors(): Promise<CleanupLog> {
  * Источник новых сирот перекрыт в приложении: `deleteBooking` теперь удаляет
  * запрос вместе с бронью. Эта функция — сеть под ним, на случай удалений мимо
  * приложения (чистка объявлений, ручные правки в консоли).
+ */
+/**
+ * ⚠️ Коллекция УПРАЗДНЕНА — пункт 23 аудита 2026-12-24. Писать в неё перестали
+ * обе площадки: состояние отмены и раньше жило в самой брони, а читателей у
+ * `cancellationRequests` не было ни на одной.
+ *
+ * Уборка ОСТАВЛЕНА нарочно, и это не забытый код. Она единственное, что может
+ * вымести остатки: правила по-прежнему позволяют старым сборкам приложения
+ * удалять здесь за собой, но сами они по коллекции не ходят, а в браузере мог
+ * остаться открытым давний вкладыш кабинета, который успеет записать документ
+ * до выкладки. Замер 24.12.2026: 0 документов.
+ *
+ * Убирать эту функцию — когда коллекция простоит пустой достаточно долго, и
+ * тогда же закрывать чтение в правилах.
  */
 export async function cleanupOrphanedCancellationRequests(): Promise<CleanupLog> {
   const startTime = Date.now();
@@ -530,7 +587,9 @@ export async function cleanupOrphanedDrafts(): Promise<CleanupLog> {
       .limit(CLEANUP_RULES.maxDeletesPerRun)
       .get();
 
-    const imagesByProp = new Map<string, string[]>();
+    // Пары «адрес + владелец»: удалять можно только из папки владельца, а по
+    // одному адресу этого не узнать — его пишет сам человек.
+    const imagesByProp = new Map<string, PropertyImage[]>();
 
     for (const doc of snap.docs) {
       // Проверяем наличие активного платежа ДО любого удаления
@@ -555,7 +614,7 @@ export async function cleanupOrphanedDrafts(): Promise<CleanupLog> {
         console.warn(`[Cleanup] Payment ${p.id} expired: no callback within ${PAYMENT_GRACE_HOURS}h`);
       }
 
-      imagesByProp.set(doc.id, doc.data().images || []);
+      imagesByProp.set(doc.id, propertyImages(doc.data()));
       deletedIds.push(doc.id);
     }
 
@@ -566,13 +625,28 @@ export async function cleanupOrphanedDrafts(): Promise<CleanupLog> {
       });
       await batch.commit();
 
+      // ⚠️ Прежде здесь стояло `url.match(/\/o\/(.+?)\?/)` — ни проверки
+      // префикса, ни проверки хозяина. Эта уборка ходит КАЖДЫЕ ДВА ЧАСА по
+      // любым черновикам, а список снимков пишет сам человек: достаточно было
+      // создать черновик с чужими адресами и подождать, чтобы навсегда стереть
+      // чужие фотографии. Аудит 2026-12-24, пункт 2.
       const bucket = admin.storage().bucket();
-      for (const [, images] of imagesByProp) {
-        for (const url of images) {
+      for (const [propertyId, images] of imagesByProp) {
+        for (const {url, ownerId} of images) {
+          const decision = ownedImagePath(url, ownerId);
+          if (decision.kind === 'unparsed') {
+            console.warn(`[Cleanup] Черновик ${propertyId}: адрес снимка не разобрался, файл остался:`, url);
+            continue;
+          }
+          if (decision.kind === 'foreign') {
+            console.warn(
+              `[Cleanup] Черновик ${propertyId}: снимок в ЧУЖОЙ папке — не трогаю: ` +
+              `${decision.path} (папка ${decision.folder || '—'}, владелец ${ownerId || '—'})`
+            );
+            continue;
+          }
           try {
-            const match = url.match(/\/o\/(.+?)\?/);
-            if (!match) continue;
-            await bucket.file(decodeURIComponent(match[1])).delete();
+            await bucket.file(decision.path).delete();
           } catch { /* файл уже удалён */ }
         }
       }

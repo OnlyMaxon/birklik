@@ -1,4 +1,4 @@
-import {admin} from '../firebase-admin';
+import {notifyModerators} from './moderators';
 
 /**
  * Уведомление модераторам о новом зарегистрировавшемся человеке.
@@ -56,39 +56,31 @@ function text(value: unknown): string {
 }
 
 export async function notifyUserRegistered(userId: string, profile: ProfileData): Promise<void> {
-  const db = admin.firestore();
-
   const name = text(profile.name);
   const email = text(profile.email);
   const phone = text(profile.phone);
 
-  // Модераторы — по полю в профиле. Настоящее право живёт в заявке токена, и
-  // список по полю может оказаться неполным; из заявки его не достать, и ровно
-  // так же ищут адресатов рассылка о бронях и рассылка жалоб на комментарии.
-  const moderators = await db.collection('users').where('isModerator', '==', true).get();
+  // Поиск модераторов и запись им в ленту — в общей `notifyModerators`.
+  // ⚠️ Самому новичку не шлём. Случай редкий — модератором становятся скриптом,
+  // уже имея учётку, — но проверка бесплатна, а уведомление «вы
+  // зарегистрировались» выглядело бы поломкой.
+  const sent = await notifyModerators(
+    {
+      type: 'newUser',
+      // ⚠️ По-английски, как и все остальные: текст пишет сервер, а язык
+      // читателя в этот миг неизвестен. Приложение показывает свой заголовок
+      // по виду уведомления, сайт — этот.
+      title: 'New user registered',
+      message: [name, email, phone].filter(Boolean).join(' · ') || 'A new account was created',
+      relatedUserId: userId,
+      relatedUserName: name,
+      relatedUserEmail: email,
+      relatedUserPhone: phone,
+    },
+    {except: [userId]}
+  );
 
-  const writes = moderators.docs
-    // Самому новичку не шлём. Случай редкий — модератором становятся скриптом,
-    // уже имея учётку, — но проверка здесь бесплатна, а уведомление «вы
-    // зарегистрировались» выглядело бы поломкой.
-    .filter((moderator) => moderator.id !== userId)
-    .map((moderator) =>
-      moderator.ref.collection('notifications').add({
-        type: 'newUser',
-        userId: moderator.id,
-        read: false,
-        // ⚠️ По-английски, как и все остальные: текст пишет сервер, а язык
-        // читателя в этот миг неизвестен. Приложение показывает свой заголовок
-        // по виду уведомления, сайт — этот.
-        title: 'New user registered',
-        message: [name, email, phone].filter(Boolean).join(' · ') || 'A new account was created',
-        relatedUserId: userId,
-        relatedUserName: name,
-        relatedUserEmail: email,
-        relatedUserPhone: phone,
-        createdAt: new Date().toISOString(),
-      })
-    );
-
-  await Promise.all(writes);
+  if (sent === 0) {
+    console.warn('[Registration] Модераторов не нашлось, уведомление никому не ушло:', userId);
+  }
 }

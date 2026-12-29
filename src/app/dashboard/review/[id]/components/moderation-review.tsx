@@ -5,9 +5,13 @@ import {useParams, useNavigate} from '@/lib/navigation'
 import {InlineSpinner, PropertyPageSkeleton} from '@/components'
 import {useLanguage} from '@/components/providers'
 import { getPropertyById, approveProperty, rejectProperty, updateProperty } from '@/services'
-import { createListingRejectedNotification } from '@/services/notifications-service'
+import { getUserContacts } from '@/services/user-service'
+import { sendNotification } from '@/services/notifications-service'
 import { districtLabel } from '@birklik/core/data'
+import { localizedText } from '@birklik/core/utils/localized'
 import { Property, Language } from '@birklik/core/types'
+import {NO_IMAGE_PLACEHOLDER} from '@/lib/images'
+import {pickLocalized} from '@birklik/core/utils/localized'
 
 export const ModerationReview: React.FC = () => {
   const { id } = useParams<{ id: string }>()
@@ -15,6 +19,10 @@ export const ModerationReview: React.FC = () => {
   const { language, t } = useLanguage()
   
   const [property, setProperty] = React.useState<Property | null>(null)
+  // Почта владельца берётся из профиля, а не из объявления: в самом объявлении
+  // её больше нет — пункт 21 аудита 2026-12-24. `null` значит «прочитать не
+  // вышло», и это не то же самое, что «почты нет».
+  const [ownerEmail, setOwnerEmail] = React.useState<string | null>(null)
   const [isLoading, setIsLoading] = React.useState(true)
   const [isProcessing, setIsProcessing] = React.useState(false)
   const [error, setError] = React.useState('')
@@ -64,6 +72,13 @@ export const ModerationReview: React.FC = () => {
           return
         }
         setProperty(prop)
+
+        // Отдельным чтением и БЕЗ await в общей цепочке: не прочиталась почта —
+        // экран разбора всё равно должен открыться, иначе модератор не сможет
+        // ни одобрить, ни отклонить объявление из-за мелочи в углу карточки.
+        if (prop.ownerId) {
+          getUserContacts(prop.ownerId).then(contacts => setOwnerEmail(contacts?.email ?? null))
+        }
       } catch (err) {
         setError(language === 'en' ? 'Error loading property' : language === 'ru' ? 'Ошибка загрузки' : 'Yükləmə xətası')
       }
@@ -92,8 +107,12 @@ export const ModerationReview: React.FC = () => {
     )
   }
 
-  const getLocalizedText = (text: Partial<Record<Language, string>>) => 
-    text[language] || text.az || text.en || ''
+  // ⚠️ Правило «каким языком показать» — из ядра. Оно было написано здесь и ещё
+  // в одиннадцати местах, причём в приложении копии расходились между собой:
+  // объявление с пустым `az` и заполненным `en` на сайте показывало английский,
+  // а в приложении — пустую строку. Пункт 34 аудита 2026-12-24.
+  const getLocalizedText = (text: Partial<Record<Language, string>>) =>
+    pickLocalized(text, language)
 
   const handleApprove = async () => {
     setIsProcessing(true)
@@ -122,18 +141,13 @@ export const ModerationReview: React.FC = () => {
     try {
       // First, send rejection notification to property owner
       if (property.ownerId) {
-        await createListingRejectedNotification(property.ownerId, {
-          type: 'listingRejected',
-          title: language === 'en' ? 'Listing Rejected' : language === 'ru' ? 'Объявление отклонено' : 'Elan rədd edildi',
-          message: language === 'en' 
-            ? `Your listing has been rejected: ${rejectionReason}`
-            : language === 'ru'
-            ? `Ваше объявление было отклонено: ${rejectionReason}`
-            : `Elanınız rədd edildi: ${rejectionReason}`,
-          read: false,
+        // Текст и заголовок объявления собирает сервер; он же сверяет, что
+        // отклоняет именно модератор. Пункт 22 аудита 2026-12-24.
+        await sendNotification({
+          kind: 'listingRejected',
+          language,
           propertyId: property.id,
-          propertyTitle: getLocalizedText(property.title),
-          rejectionReason: rejectionReason
+          rejectionReason
         })
       }
 
@@ -172,8 +186,11 @@ export const ModerationReview: React.FC = () => {
     try {
       // Update property with edited data
       const updated = await updateProperty(property.id, {
-        title: { az: editedTitle, en: editedTitle, ru: editedTitle },
-        description: { az: editedDescription, en: editedDescription, ru: editedDescription },
+        // Здесь все три языка писались и раньше — через общую `localizedText`
+        // уже для того, чтобы четвёртая копия этой записи не разошлась с
+        // остальными, как разошлись редакторы (пункт 17 аудита 2026-12-24).
+        title: localizedText(editedTitle),
+        description: localizedText(editedDescription),
         price: {
           ...property.price,
           daily: editedPrice
@@ -262,7 +279,7 @@ export const ModerationReview: React.FC = () => {
                   <div className="mr-gallery-wrapper">
                     <div className="mr-gallery-main">
                       <img 
-                        src={property.images[currentImageIndex] || 'https://via.placeholder.com/600x400?text=No+Image'} 
+                        src={property.images[currentImageIndex] || NO_IMAGE_PLACEHOLDER} 
                         alt={`${getLocalizedText(property.title)} - ${currentImageIndex + 1}`} 
                         className="review-image"
                       />
@@ -308,7 +325,7 @@ export const ModerationReview: React.FC = () => {
                   </div>
                 ) : (
                   <img 
-                    src="https://via.placeholder.com/600x400?text=No+Image" 
+                    src={NO_IMAGE_PLACEHOLDER} 
                     alt="No images available" 
                     className="review-image"
                   />
@@ -354,7 +371,7 @@ export const ModerationReview: React.FC = () => {
                   <h3>{language === 'en' ? 'Owner Information' : language === 'ru' ? 'Информация владельца' : 'Sahib Məlumatı'}</h3>
                   <p><strong>Name:</strong> {property.owner?.name || '-'}</p>
                   <p><strong>Phone:</strong> {property.owner?.phone || '-'}</p>
-                  <p><strong>Email:</strong> {property.owner?.email || '-'}</p>
+                  <p><strong>Email:</strong> {ownerEmail || property.owner?.email || '-'}</p>
                 </div>
 
                 {property.amenities && property.amenities.length > 0 && (

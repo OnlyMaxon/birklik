@@ -1,8 +1,16 @@
 import {afterAll, beforeEach, describe, it} from 'vitest'
 import {assertFails, assertSucceeds} from '@firebase/rules-unit-testing'
-import {collection, doc, getDocs, query, setDoc, where} from 'firebase/firestore'
+import {collection, deleteDoc, doc, getDocs, query, setDoc, updateDoc, where} from 'firebase/firestore'
 import {getTestEnv, authed, moderator, OWNER, GUEST, STRANGER, PROPERTY_ID} from './helpers'
 
+// ⚠️ КОЛЛЕКЦИЯ УПРАЗДНЕНА (пункт 23 аудита 2026-12-24): писать сюда перестали
+// обе площадки, состояние отмены живёт в самой брони. Чтение и удаление
+// оставлены НАМЕРЕННО — приложение 1.0.15–1.0.17 ищет здесь при удалении, и в
+// его `deleteProperty` этот поиск стоит ПЕРЕД удалением самих броней. Запрети
+// чтение — запрос упал бы, catch проглотил бы отказ, и брони остались бы
+// неудалёнными. Поэтому проверки чтения ниже сохранены как есть: они стерегут
+// именно уборку у старых сборок.
+//
 // Проверяется боевой путь удаления брони. Сама бронь модератору была разрешена
 // всегда, но deleteBooking сначала подчищает связанные запросы отмены — и вот
 // этот поиск ему запрещали. Исключение обрывало всю функцию, в браузере
@@ -102,5 +110,56 @@ describe('cancellationRequests: поиск при удалении брони', 
 
   it('ЗАПРЕЩЕНО постороннему читать всю коллекцию', async () => {
     await assertFails(getDocs(requests(authed(env, STRANGER))))
+  })
+})
+
+describe('cancellationRequests: создавать нельзя никому', () => {
+  // Создание было подделываемым: правила требовали только `guestId == uid`, а
+  // `bookingId`, `propertyId` и `ownerId` принимали как есть. Теперь дверь
+  // закрыта целиком, и проверяется это от лица каждого, у кого раньше было
+  // право.
+  it('ЗАПРЕЩЕНО гостю завести запрос', async () => {
+    await assertFails(
+      setDoc(doc(requests(authed(env, GUEST)), 'req-new'), requestDoc())
+    )
+  })
+
+  it('ЗАПРЕЩЕНО владельцу завести запрос', async () => {
+    await assertFails(
+      setDoc(doc(requests(authed(env, OWNER)), 'req-new'), requestDoc({guestId: OWNER}))
+    )
+  })
+
+  it('ЗАПРЕЩЕНО даже модератору', async () => {
+    await assertFails(
+      setDoc(doc(requests(moderator(env)), 'req-new'), requestDoc())
+    )
+  })
+
+  it('ЗАПРЕЩЕНО владельцу отвечать на запрос', async () => {
+    // Раньше владелец переводил статус в approved/rejected. Отвечать не на что:
+    // решение записывается в саму бронь.
+    await assertFails(
+      updateDoc(doc(requests(authed(env, OWNER)), 'req-1'), {
+        status: 'approved',
+        respondedAt: '2026-12-27T00:00:00.000Z'
+      })
+    )
+  })
+})
+
+describe('cancellationRequests: уборка старых сборок жива', () => {
+  // ⚠️ Самое важное в этом файле после упразднения: приложение в магазинах
+  // по-прежнему ходит сюда, и ходить ему нужно БЕЗ отказа.
+  it('владелец удаляет оставшийся документ', async () => {
+    await assertSucceeds(deleteDoc(doc(requests(authed(env, OWNER)), 'req-1')))
+  })
+
+  it('гость удаляет оставшийся документ', async () => {
+    await assertSucceeds(deleteDoc(doc(requests(authed(env, GUEST)), 'req-1')))
+  })
+
+  it('ЗАПРЕЩЕНО постороннему удалять чужой', async () => {
+    await assertFails(deleteDoc(doc(requests(authed(env, STRANGER)), 'req-1')))
   })
 })

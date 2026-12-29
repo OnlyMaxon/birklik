@@ -1,7 +1,7 @@
 'use client'
 
 import React from 'react'
-import {toImageApiUrl} from '@/lib/images'
+import {toImageApiUrl, NO_IMAGE_PLACEHOLDER} from '@/lib/images'
 
 interface ImageGalleryProps {
   images: string[]
@@ -11,7 +11,7 @@ interface ImageGalleryProps {
 // Заглушка на случай объявления без единой фотографии. Без неё галерея рисовала
 // <img> с пустым src: браузер показывал сломанную картинку, а стрелки и счётчик
 // листали пустоту.
-const NO_IMAGE = 'https://via.placeholder.com/900x600?text=No+Image'
+const NO_IMAGE = NO_IMAGE_PLACEHOLDER
 
 export const ImageGallery: React.FC<ImageGalleryProps> = ({ images, alt }) => {
   const imageUrls = React.useMemo(() => {

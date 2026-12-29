@@ -115,18 +115,56 @@ service cloud.firestore {
 
     match /users/{userId}/notifications/{notificationId} {
       allow read: if request.auth != null && request.auth.uid == userId;
-      // Писать в ЧУЖУЮ подколлекцию разрешено намеренно: уведомления рассылает
-      // клиент — владельцу о брони, гостю об ответе, модераторам о жалобе.
-      // Но само уведомление обязано признавать своего адресата: без сверки
-      // userId с путём документ мог заявить любого получателя и сбить разбор
-      // на клиенте.
-      allow create: if request.auth != null
-        && request.resource.data.userId == userId
-        && request.resource.data.read == false
-        && request.resource.data.type is string
-        && request.resource.data.message is string;
+      // ⚠️ Из браузера и с телефона уведомления НЕ СОЗДАЮТСЯ ВОВСЕ.
+      //
+      // Раньше писать в ЧУЖУЮ ленту разрешалось намеренно: рассылал клиент —
+      // владельцу о брони, гостю об ответе, модератору о жалобе. Проверка тут
+      // была, и неглупая: документ обязан признавать своего адресата. Но
+      // `title` и `message` оставались произвольной строкой, то есть любой
+      // вошедший мог положить кому угодно «ваш аккаунт заблокирован,
+      // подтвердите данные по ссылке» — в настоящую ленту, с настоящим
+      // значком. Пункт 22 аудита 2026-12-24.
+      //
+      // Теперь уведомления рождаются ТОЛЬКО на сервере: сайт через
+      // `/api/notifications` (там же сверяется право уведомлять именно этого
+      // человека и собирается текст), остальное — триггеры функций. И те и
+      // другие работают под сервис-аккаунтом, которого правила не касаются.
+      //
+      // ⚠️ Почему это можно было сузить СРАЗУ, в отличие от правил по броням:
+      // приложение уведомлений не создавало ни в одной сборке — проверено по
+      // шестидесяти коммитам его истории. Старые сборки 1.0.15–1.0.17 ничего не
+      // потеряют.
+      allow create: if false;
       allow update: if request.auth != null && request.auth.uid == userId;
       allow delete: if request.auth != null && request.auth.uid == userId;
+    }
+
+    // Сколько снимков поместится в объявление.
+    //
+    // ⚠️ Предел жил ТОЛЬКО в интерфейсе: сайт проверял его в браузере,
+    // приложение — в форме, а правила про поле `images` не знали вовсе — слово
+    // `images` не встречалось здесь ни разу. То есть предел был вежливой
+    // просьбой, а не правилом. Аудит 2026-12-24, пункт 6.
+    //
+    // Число — предел самого щедрого тарифа (Premium, 30). Делить по тарифам
+    // здесь нельзя: ступень меняется после оплаты, и объявление с тридцатью
+    // снимками, у которого истёк Premium, перестало бы сохраняться вовсе —
+    // владелец не смог бы даже поправить описание. Точную границу по тарифу
+    // держит интерфейс, правила стерегут порядок величины.
+    //
+    // ⚠️⚠️ Проверить КАЖДЫЙ адрес правила не могут: по списку они не ходят,
+    // циклов в них нет. Поэтому «файл принадлежит владельцу» проверяется там,
+    // где это возможно, — на сервере, в `ownedImagePath` (пункт 2 аудита).
+    // Здесь только счёт.
+    //
+    // ⚠️ Отсутствие ключа — это РАЗРЕШЕНО. Правка, не трогающая снимки, поля
+    // `images` в запросе не несёт вовсе, и требование «поле есть и не длиннее
+    // тридцати» отбивало бы любое сохранение описания. Та же ловушка, что с
+    // ключами заявки в `isBlocked()`.
+    function imagesWithinLimit() {
+      return !('images' in request.resource.data)
+        || (request.resource.data.images is list
+            && request.resource.data.images.size() <= 30);
     }
 
     match /properties/{propertyId} {
@@ -141,6 +179,7 @@ service cloud.firestore {
       allow create: if request.auth != null
         && !isBlocked()
         && isEmailVerified()
+        && imagesWithinLimit()
         && request.resource.data.ownerId == request.auth.uid
         && request.resource.data.isFeatured == false
         && !request.resource.data.keys().hasAny(['premiumExpiresAt', 'vipExpiresAt'])
@@ -179,6 +218,7 @@ service cloud.firestore {
         // после чего разблокировка не вернула бы ему ничего.
         (isOwner(resource.data.ownerId)
           && !isBlocked()
+          && imagesWithinLimit()
           && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
                'ownerId', 'createdAt', 'status', 'listingTier', 'premiumExpiresAt', 'vipExpiresAt', 'isFeatured',
                'boostedAt', 'hiddenByBlock',
@@ -418,40 +458,36 @@ service cloud.firestore {
     }
 
     match /cancellationRequests/{requestId} {
-      // Read: guest can read their own cancellation requests, or owner can read requests for their properties
-      // Модератор добавлен потому, что удаление брони сначала подчищает связанные с
-      // ней запросы отмены, а этот поиск ему запрещали — весь deleteBooking падал
-      // с permission-denied ещё до самой брони.
+      // ⚠️ КОЛЛЕКЦИЯ УПРАЗДНЕНА. Пункт 23 аудита 2026-12-24.
       //
-      // ⚠️ Правила запроса проверяются по его условиям, а не по найденным документам.
-      // Две первые ветки требуют, чтобы в запросе стояло ограничение по guestId или
-      // ownerId; ветка модератора данных документа не касается, поэтому ему разрешён
-      // поиск по одному bookingId. См. cleanupCancellationRequests в booking-service.
+      // Настоящее состояние отмены и раньше жило в самой брони
+      // (`status: 'cancellation_requested'`), а сайт вдобавок заводил здесь
+      // документ с именем и почтой гостя внутри. Читателей у коллекции не было
+      // ни на одной площадке: её только записывали и подчищали, и в боевой базе
+      // так осело 52 висящих документа. Приложение её не создавало вовсе.
+      // Замер 24.12.2026: 0 документов — переносить было нечего.
+      //
+      // ⚠️ Чтение и удаление ОСТАВЛЕНЫ, и это не забывчивость. Приложение
+      // 1.0.15–1.0.17 ищет здесь при удалении объявления и брони, и в его
+      // `deleteProperty` этот поиск стоит ПЕРЕД удалением самих броней:
+      // запрети чтение — запрос упал бы, catch проглотил бы отказ, и брони
+      // остались бы неудалёнными. То есть запрет на чтение сломал бы уборку у
+      // старых сборок молча. Пустая коллекция отвечает им пустым списком, и
+      // всё работает.
+      //
+      // Закрывать чтение — после выхода сборки, которая сюда не ходит.
       allow read: if request.auth != null && (
         request.auth.uid == resource.data.guestId
         || request.auth.uid == resource.data.ownerId
         || isModerator()
       );
 
-      // Create: guest must match auth user
-      allow create: if request.auth != null
-        && request.resource.data.guestId == request.auth.uid
-        && request.resource.data.bookingId != null
-        && request.resource.data.propertyId != null
-        && request.resource.data.ownerId != null
-        && request.resource.data.guestName != null
-        && request.resource.data.guestEmail != null
-        && request.resource.data.checkInDate != null
-        && request.resource.data.checkOutDate != null
-        && request.resource.data.status == 'pending';
+      // Создавать нельзя никому: писать сюда перестали обе площадки.
+      allow create: if false;
+      allow update: if false;
 
-      // Update: only property owner can update status (approve/reject)
-      allow update: if request.auth != null
-        && isOwner(resource.data.ownerId)
-        && (request.resource.data.status == 'approved' || request.resource.data.status == 'rejected')
-        && request.resource.data.respondedAt != null;
-
-      // Delete: guest, owner, or moderator can delete
+      // Удаление оставлено по той же причине, что и чтение: старые сборки
+      // подчищают здесь за собой. Удалять нечего, но отказ им не нужен.
       allow delete: if request.auth != null && (
         request.auth.uid == resource.data.guestId
         || request.auth.uid == resource.data.ownerId

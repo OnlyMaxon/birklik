@@ -3,6 +3,8 @@ import {notFound} from 'next/navigation'
 import {PropertyDetails} from './components/property-details'
 import {PropertyJsonLd} from './components/property-json-ld'
 import {getSession} from '@/lib/auth/session'
+import {headers} from 'next/headers'
+import {shouldCountView} from './lib/views'
 import {
   getPropertyMetadata,
   getProperty,
@@ -85,7 +87,18 @@ export default async function Page({params}: PropertyRouteProps) {
     session ? getUserRatingForProperty(parsedId.data, session.uid) : Promise.resolve(null)
   ])
 
-  recordPropertyView(parsedId.data)
+  // ⚠️ Просмотр засчитывается НЕ всякий. Робот, хозяин объявления и модератор
+  // к спросу отношения не имеют, а запись шла на каждый показ подряд — см.
+  // `lib/views.ts`, пункт 28 аудита 2026-12-24.
+  if (
+    shouldCountView({
+      userAgent: (await headers()).get('user-agent'),
+      isOwner,
+      isModerator: session?.moderator
+    })
+  ) {
+    recordPropertyView(parsedId.data)
+  }
 
   // Заголовок и описание берём из того же кэшированного источника, что и
   // мета-теги, чтобы разметка и <title> не разъезжались.

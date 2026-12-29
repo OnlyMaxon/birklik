@@ -1,5 +1,11 @@
 // functions/src/cleanup/storage-cleanup.ts
 import {admin} from '../firebase-admin';
+// ⚠️ Разборщик общий, а не местный. Здесь он работает НАОБОРОТ — защищает
+// нынешний аватар от удаления, — и потому неполнота опаснее вдвойне: не
+// разобрал адрес, значит не узнал живой аватар и снёс его как старый.
+// Прежний местный вариант знал только `/o/` и `/api/images/`, а в базе
+// встречаются ещё `gs://`, `storage.googleapis.com` и готовый путь.
+import {imageStoragePath} from '../utils/storage-paths';
 
 interface StorageCleanupLog {
   timestamp: Date;
@@ -9,20 +15,6 @@ interface StorageCleanupLog {
   deletedFiles: string[];
   error?: string;
   duration: number;
-}
-
-/**
- * Достаёт Storage-путь из legacy download-URL или /api/images URL.
- * https://.../o/properties%2Fuid%2F123_a.jpg?alt=media  →  properties/uid/123_a.jpg
- */
-function storagePathFromUrl(url: string): string | null {
-  const match = url?.match?.(/\/o\/([^?]+)/) || url?.match?.(/\/api\/images\/([^?"\s]+)/);
-  if (!match) return null;
-  try {
-    return decodeURIComponent(match[1]);
-  } catch {
-    return null; // повреждённый URL — файл лучше оставить в покое
-  }
 }
 
 /** Максимальная глубина обхода подколлекций. Реальная вложенность — 2. */
@@ -54,8 +46,32 @@ export async function collectReferencedPaths(): Promise<Set<string>> {
           }
         }
       }
-      for (const sub of await doc.ref.listCollections()) {
-        await walk(sub, depth + 1);
+    }
+
+    // ⚠️ Подколлекции спрашиваются ПАЧКАМИ, а не по одному документу за раз.
+    // `listCollections()` идёт на КАЖДЫЙ документ, и строго подряд это сотни
+    // обращений, выстроенных в очередь: сегодня минуты, а с ростом базы уборка
+    // упрётся в срок выполнения и начнёт отказывать целиком. Пункт 31 аудита
+    // 2026-12-24.
+    //
+    // ⚠️⚠️ Список подколлекций НЕ ЗАШИТ, и зашивать его нельзя. Подколлекция в
+    // проекте сейчас одна — `users/{id}/notifications`, — и соблазн спрашивать
+    // только её велик. Но появись завтра вторая, со ссылкой на картинку внутри,
+    // уборка сочла бы эту картинку ничьей и УДАЛИЛА. Ровно так 2026-08-09
+    // погибли 49 живых фотографий: набор ссылок собирали не по всей базе, а по
+    // выборке, и всё, что в неё не попало, выглядело ничьим. Поэтому
+    // спрашиваем у всех — но разом, а не в очередь.
+    //
+    // Двадцать одновременно: Firestore такое держит спокойно, а памяти не ест —
+    // ответ у `listCollections` крошечный.
+    const BATCH = 20;
+    for (let from = 0; from < snap.docs.length; from += BATCH) {
+      const batch = snap.docs.slice(from, from + BATCH);
+      const found = await Promise.all(batch.map((item: any) => item.ref.listCollections()));
+      for (const subs of found) {
+        for (const sub of subs) {
+          await walk(sub, depth + 1);
+        }
       }
     }
   };
@@ -105,11 +121,46 @@ export async function cleanupOrphanedImages(): Promise<StorageCleanupLog> {
     const [files] = await bucket.getFiles({ prefix: 'properties/' });
 
     // Сначала собираем кандидатов, и только потом решаем, удалять ли вообще.
+    //
+    // ⚠️⚠️ **Возраст проверяется ЗДЕСЬ, а не в цикле удаления ниже.** Это и была
+    // беда, найденная аудитом 2026-12-24 (пункт 14): свежие файлы пропускались
+    // при удалении, но ДО ЭТОГО попадали в счёт кандидатов — и раздували его.
+    //
+    // Чем это кончалось. Подача объявления грузит снимки ДО создания документа:
+    // сорвалась запись — и двадцать-тридцать файлов остались ничьими. Две
+    // сорвавшиеся подачи по 29 снимков давали 58 кандидатов при пороге в 57 —
+    // и уборка отказывала ЦЕЛИКОМ, не удаляя даже настоящих старых сирот. Так
+    // она могла не работать неделями, а в журнале был бы отказ, которого никто
+    // не читает.
+    //
+    // Теперь в счёт идёт только то, что РЕАЛЬНО будет удалено. Порог от этого
+    // не ослаб: он по-прежнему ловит «мы перестали понимать формат ссылки» —
+    // при такой беде ничьими выглядят СТАРЫЕ файлы, а их отсев по возрасту не
+    // убирает.
+    //
+    // ⚠️ Дата берётся из уже полученного списка (`file.metadata`): обход
+    // `getMetadata()` по каждому файлу — это запрос на файл, а их тысяча.
     const candidates: typeof files = [];
+    let freshSkipped = 0;
     for (const file of files) {
       if (file.name.split('/').length < 3) continue; // ждём properties/{userId}/{filename}
       if (referencedPaths.has(file.name)) continue;
+
+      const updated = file.metadata?.updated;
+      // Даты нет — считаем файл свежим и не трогаем. Ошибаться надо в сторону
+      // «оставить»: удалённый файл не вернуть.
+      if (!updated || new Date(updated as string) > cutoff) {
+        freshSkipped += 1;
+        continue;
+      }
+
       candidates.push(file);
+    }
+
+    if (freshSkipped > 0) {
+      // Видеть это полезно: всплеск означает сорвавшиеся подачи, то есть людей,
+      // у которых объявление не создалось.
+      console.log(`[Cleanup] orphaned images: свежих файлов пропущено ${freshSkipped}`);
     }
 
     // Порог здравого смысла.
@@ -135,13 +186,10 @@ export async function cleanupOrphanedImages(): Promise<StorageCleanupLog> {
       return { timestamp: new Date(), type: 'orphaned_images', status: 'failed', count: 0, deletedFiles, error: `too many orphan candidates: ${candidates.length}/${files.length}`, duration: Date.now() - startTime };
     }
 
+    // Возраст здесь больше не проверяется — он уже учтён при отборе кандидатов.
     for (const file of candidates) {
       if (count >= 500) break;
       try {
-        const [metadata] = await file.getMetadata();
-        // Пропускаем свежие файлы (могут ещё не быть привязаны)
-        if (new Date(metadata.updated as string) > cutoff) continue;
-
         await file.delete();
         deletedFiles.push(file.name);
         count++;
@@ -244,7 +292,7 @@ export async function cleanupOldAvatars(): Promise<StorageCleanupLog> {
           const avatarUrl: string | undefined = userDoc.exists ? userDoc.data()?.['avatar'] : undefined;
           currentAvatarPathByUser.set(
             userId,
-            avatarUrl ? storagePathFromUrl(avatarUrl) : null
+            avatarUrl ? imageStoragePath(avatarUrl) : null
           );
         }
 
