@@ -75,6 +75,22 @@ const HEADER = `// ⚠️⚠️ ПОРОЖДАЁМЫЙ ФАЙЛ. Руками н
 
 const digest = text => createHash('sha256').update(text).digest('hex')
 
+/**
+ * Концы строк — всегда LF, независимо от того, как гит выдал подлинник.
+ *
+ * ⚠️ Без этого сторож расхождения кричал бы попусту. У репозитория
+ * `core.autocrlf` настроен по-виндовому: в рабочую копию файлы приезжают с
+ * CRLF, а порождались они здесь с LF — и `--check` объявлял расхождением
+ * РАЗНИЦУ В НЕВИДИМЫХ СИМВОЛАХ. Поймано 29.12.2026 сразу после первого
+ * настоящего `reset --hard` в подмодуле: четыре файла из десяти разошлись, и
+ * ни один — по содержанию.
+ *
+ * Хуже самой ошибки то, чем она грозила: сторож, который врёт, перестают
+ * читать. А он поставлен ловить настоящее расхождение правил, из-за которого
+ * однажды снесли 49 живых фотографий.
+ */
+const normalize = text => text.split('\r\n').join('\n')
+
 /** Все .ts-файлы по пути: либо один файл, либо всё дерево папки. */
 function sources(entry) {
   const full = join(core, entry)
@@ -101,7 +117,7 @@ const wanted = new Map()
 
 for (const [entry] of FILES) {
   for (const file of sources(entry)) {
-    const text = readFileSync(join(core, file), 'utf8')
+    const text = normalize(readFileSync(join(core, file), 'utf8'))
     wanted.set(file, HEADER.replace('{path}', file) + text)
   }
 }
@@ -115,7 +131,7 @@ if (check) {
       drifted += 1
       continue
     }
-    if (digest(readFileSync(target, 'utf8')) !== digest(text)) {
+    if (digest(normalize(readFileSync(target, 'utf8'))) !== digest(text)) {
       console.error(`РАЗОШЛОСЬ с ядром: src/generated/${file}`)
       drifted += 1
     }
