@@ -1,5 +1,6 @@
 import React from 'react'
 import { CircleMarker, useMap, useMapEvents } from 'react-leaflet'
+import { reverseAddressFrom } from '@birklik/core/utils/geocode'
 
 /**
  * Props for the LocationPicker component
@@ -23,22 +24,9 @@ interface LocationPickerProps {
  */
 export const DEFAULT_COORDINATES = { lat: 40.4093, lng: 49.8671 }
 
-/**
- * Sanitize API response to prevent XSS attacks
- * Removes HTML tags, javascript: protocols, and event handlers
- * @param {string} input - Raw API response string
- * @returns {string} Sanitized string (max 255 chars)
- */
-export const sanitizeApiResponse = (input: string): string => {
-  if (typeof input !== 'string') return ''
-  
-  return input
-    .replace(/<[^>]*>/g, '')  // Remove HTML tags
-    .replace(/javascript:/gi, '')  // Remove javascript: protocol
-    .replace(/on\w+\s*=/gi, '')  // Remove event handlers
-    .trim()
-    .slice(0, 255)
-}
+// sanitizeApiResponse удалена 2026-12-29: очистка ответа переехала в ядро, в
+// `reverseAddressFrom` — там же, где теперь выбирается поле адреса и
+// проверяется страна. Снаружи её не звал никто.
 
 /**
  * MapCenterUpdater - Updates map center when coordinates change
@@ -111,31 +99,14 @@ export const LocationPicker: React.FC<LocationPickerProps> = ({ coordinates, onC
           .then(res => res.json())
           .then(data => {
             clearTimeout(timeoutId)
-            let address = ''
-            
-            if (data && typeof data === 'object' && data.address && typeof data.address === 'object') {
-              address = [
-                data.address.village,
-                data.address.suburb,
-                data.address.city_district,
-                data.address.county,
-                data.address.city,
-                data.address.town,
-                data.display_name ? data.display_name.split(',')[0] : ''
-              ]
-                .find(a => typeof a === 'string' && a.length > 0) || ''
-            }
-            
-            const sanitizedAddress = sanitizeApiResponse(address)
-            
-            if (
-              data &&
-              typeof data.address === 'object' &&
-              (data.address.country === 'Azerbaijan' || data.address.country_code === 'az') &&
-              sanitizedAddress.length > 0
-            ) {
-              onAddressReverse(sanitizedAddress)
-            }
+            // ⚠️ Разбор ответа — ОБЩИЙ с приложением (`reverseAddressFrom` в
+            // ядре). Он жил здесь, а приложение подставляло `display_name`
+            // целиком: на одну и ту же точку сайт давал «Mərdəkan», а
+            // приложение — «Baku Electronics, Almas İldırım küç., Mərdəkan,
+            // 1044, Azərbaycan». Выбор поля, проверка страны и очистка ответа
+            // теперь в одном месте. Найдено владельцем на сборке 1.0.19.
+            const address = reverseAddressFrom(data)
+            if (address) onAddressReverse(address)
           })
           .catch(() => {
             clearTimeout(timeoutId)
